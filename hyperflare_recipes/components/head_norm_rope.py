@@ -16,13 +16,14 @@ def _norm_rope(source, weight, cosine, sine, output,
                ROWS: tl.constexpr, HEADS: tl.constexpr, WIDTH: tl.constexpr,
                TOKEN_STRIDE: tl.constexpr, HEAD_STRIDE: tl.constexpr,
                ROTARY: tl.constexpr, COS_STRIDE: tl.constexpr, SIN_STRIDE: tl.constexpr,
-               EPS: tl.constexpr, BLOCK_ROWS: tl.constexpr):
+               EPS: tl.constexpr, BLOCK_ROWS: tl.constexpr,
+               WEIGHT_OFFSET: tl.constexpr = 1.0):
     rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     columns = tl.arange(0, WIDTH)
     token, head = rows // HEADS, rows % HEADS
     values = tl.load(source + token[:, None] * TOKEN_STRIDE + head[:, None] * HEAD_STRIDE
                      + columns[None, :], rows[:, None] < ROWS, 0, eviction_policy="evict_first").to(tl.float32)
-    gains = tl.load(weight + columns).to(tl.float32) + 1.0
+    gains = tl.load(weight + columns).to(tl.float32) + WEIGHT_OFFSET
     inverse = tl.rsqrt(tl.sum(values * values, 1) / WIDTH + EPS)
     normalized = (values * inverse[:, None] * gains[None, :]).to(tl.bfloat16).to(tl.float32)
     partner_columns = tl.where(columns < ROTARY // 2, columns + ROTARY // 2,
@@ -41,12 +42,13 @@ def _norm_rope(source, weight, cosine, sine, output,
     tl.store(output + rows[:, None] * WIDTH + columns[None, :], result, rows[:, None] < ROWS)
 
 
-def head_norm_rope(source, weight, cosine, sine, output, *, eps):
+def head_norm_rope(source, weight, cosine, sine, output, *, eps, weight_offset: float = 1.0):
     """Write BF16-rounded head normalization and partial rotation without temporary storage."""
     torch.library.wrap_triton(_norm_rope)[(triton.cdiv(source.shape[0] * source.shape[1], 4),)](
         source, weight, cosine, sine, output, source.shape[0] * source.shape[1],
         source.shape[1], source.shape[2], source.stride(0), source.stride(1),
         cosine.shape[-1], cosine.stride(0), sine.stride(0), eps, 4,
+        float(weight_offset),
         num_warps=4, enable_fp_fusion=False)
 
 
@@ -1536,3 +1538,491 @@ def context_kv_qwen3_norm_rope_scatter(
         window, kv_heads, head_dim, half, half_block, float(eps), heads_per_cta,
         num_warps=num_warps, enable_fp_fusion=False,
     )
+
+
+_MAX_GEMMA4_HEAD_DIM = 512
+
+
+def _gemma4_head_group_config(head_dim: int, *head_counts: int) -> tuple[int, int, int]:
+    half_block = max(16, triton.next_power_of_2(head_dim // 2))
+    if half_block <= 64:
+        max_heads = 8
+    elif half_block <= 128:
+        max_heads = 4
+    else:
+        max_heads = 2
+    heads_per_cta = 1
+    for candidate in (8, 4, 2, 1):
+        if candidate <= max_heads and all(count % candidate == 0 for count in head_counts):
+            heads_per_cta = candidate
+            break
+    if half_block <= 64:
+        num_warps = heads_per_cta if heads_per_cta >= 4 else 1
+    elif half_block <= 128:
+        num_warps = max(2, heads_per_cta)
+    else:
+        num_warps = 4 if heads_per_cta >= 2 else 2
+    return half_block, heads_per_cta, num_warps
+
+
+@triton.jit
+def _qkv_gemma4_norm_rope(
+    QKV,
+    QW,
+    KW,
+    CosSin,
+    QOut,
+    KOut,
+    VOut,
+    QKV_STRIDE: tl.constexpr,
+    CS_STRIDE: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    ROTARY_HALF: tl.constexpr,
+    EPS: tl.constexpr,
+    H_PER_CTA: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    head0 = group * H_PER_CTA
+    heads = head0 + tl.arange(0, H_PER_CTA)
+    cols = tl.arange(0, HALF_BLOCK)
+    col_valid = cols < HALF
+    valid = col_valid[None, :]
+    src_base = token * QKV_STRIDE + heads[:, None].to(tl.int64) * HEAD_DIM
+    x0 = tl.load(QKV + src_base + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(QKV + src_base + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sum_sq = tl.sum(x0 * x0 + x1 * x1, axis=1)
+    inv = libdevice.rsqrt(tl.div_rn(sum_sq, float(HEAD_DIM)) + EPS)[:, None]
+    if head0 < Q_HEADS + KV_HEADS:
+        is_q = head0 < Q_HEADS
+        w_ptr = QW if is_q else KW
+        w0 = tl.load(w_ptr + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+        w1 = tl.load(w_ptr + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+        y0_bf16 = _round(x0 * inv * w0)
+        y1_bf16 = _round(x1 * inv * w1)
+        y0 = y0_bf16.to(tl.float32)
+        y1 = y1_bf16.to(tl.float32)
+        rot_valid = cols < ROTARY_HALF
+        cs_base = token * CS_STRIDE
+        c = tl.load(CosSin + cs_base + cols, mask=rot_valid, other=1.0).to(tl.float32)[None, :]
+        s = tl.load(CosSin + cs_base + ROTARY_HALF + cols, mask=rot_valid, other=0.0).to(tl.float32)[None, :]
+        r0 = _round(_round(y0 * c).to(tl.float32) + _round((-y1) * s).to(tl.float32))
+        r1 = _round(_round(y1 * c).to(tl.float32) + _round(y0 * s).to(tl.float32))
+        out0 = tl.where(rot_valid[None, :], r0, y0_bf16)
+        out1 = tl.where(rot_valid[None, :], r1, y1_bf16)
+        if is_q:
+            dst_base = (token * Q_HEADS + heads[:, None].to(tl.int64)) * HEAD_DIM
+            tl.store(QOut + dst_base + cols[None, :], out0, mask=valid)
+            tl.store(QOut + dst_base + HALF + cols[None, :], out1, mask=valid)
+        else:
+            k_heads = (heads - Q_HEADS).to(tl.int64)
+            dst_base = (token * KV_HEADS + k_heads[:, None]) * HEAD_DIM
+            tl.store(KOut + dst_base + cols[None, :], out0, mask=valid)
+            tl.store(KOut + dst_base + HALF + cols[None, :], out1, mask=valid)
+    else:
+        v_heads = (heads - (Q_HEADS + KV_HEADS)).to(tl.int64)
+        out0 = _round(x0 * inv)
+        out1 = _round(x1 * inv)
+        dst_base = (token * KV_HEADS + v_heads[:, None]) * HEAD_DIM
+        tl.store(VOut + dst_base + cols[None, :], out0, mask=valid)
+        tl.store(VOut + dst_base + HALF + cols[None, :], out1, mask=valid)
+
+
+@triton.jit
+def _qk_gemma4_norm_rope_keqv(
+    QK,
+    QW,
+    KW,
+    CosSin,
+    QOut,
+    KOut,
+    VLoOut,
+    VHiOut,
+    QK_STRIDE: tl.constexpr,
+    CS_STRIDE: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    ROTARY_HALF: tl.constexpr,
+    EPS: tl.constexpr,
+    H_PER_CTA: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    head0 = group * H_PER_CTA
+    heads = head0 + tl.arange(0, H_PER_CTA)
+    cols = tl.arange(0, HALF_BLOCK)
+    col_valid = cols < HALF
+    valid = col_valid[None, :]
+    src_base = token * QK_STRIDE + heads[:, None].to(tl.int64) * HEAD_DIM
+    x0 = tl.load(QK + src_base + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(QK + src_base + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sum_sq = tl.sum(x0 * x0 + x1 * x1, axis=1)
+    inv = libdevice.rsqrt(tl.div_rn(sum_sq, float(HEAD_DIM)) + EPS)[:, None]
+    is_q = head0 < Q_HEADS
+    w_ptr = QW if is_q else KW
+    w0 = tl.load(w_ptr + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    w1 = tl.load(w_ptr + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    y0_bf16 = _round(x0 * inv * w0)
+    y1_bf16 = _round(x1 * inv * w1)
+    y0 = y0_bf16.to(tl.float32)
+    y1 = y1_bf16.to(tl.float32)
+    rot_valid = cols < ROTARY_HALF
+    cs_base = token * CS_STRIDE
+    c = tl.load(CosSin + cs_base + cols, mask=rot_valid, other=1.0).to(tl.float32)[None, :]
+    s = tl.load(CosSin + cs_base + ROTARY_HALF + cols, mask=rot_valid, other=0.0).to(tl.float32)[None, :]
+    r0 = _round(_round(y0 * c).to(tl.float32) + _round((-y1) * s).to(tl.float32))
+    r1 = _round(_round(y1 * c).to(tl.float32) + _round(y0 * s).to(tl.float32))
+    out0 = tl.where(rot_valid[None, :], r0, y0_bf16)
+    out1 = tl.where(rot_valid[None, :], r1, y1_bf16)
+    if is_q:
+        dst_base = (token * Q_HEADS + heads[:, None].to(tl.int64)) * HEAD_DIM
+        tl.store(QOut + dst_base + cols[None, :], out0, mask=valid)
+        tl.store(QOut + dst_base + HALF + cols[None, :], out1, mask=valid)
+    else:
+        k_heads = (heads - Q_HEADS).to(tl.int64)
+        k_base = (token * KV_HEADS + k_heads[:, None]) * HEAD_DIM
+        tl.store(KOut + k_base + cols[None, :], out0, mask=valid)
+        tl.store(KOut + k_base + HALF + cols[None, :], out1, mask=valid)
+        v_base = (token * KV_HEADS + k_heads[:, None]) * HALF
+        tl.store(VLoOut + v_base + cols[None, :], _round(x0 * inv), mask=valid)
+        tl.store(VHiOut + v_base + cols[None, :], _round(x1 * inv), mask=valid)
+
+
+@triton.jit
+def _k_gemma4_norm_rope_keqv(
+    KRaw,
+    KW,
+    CosSin,
+    KOut,
+    VLoOut,
+    VHiOut,
+    K_STRIDE: tl.constexpr,
+    CS_STRIDE: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    ROTARY_HALF: tl.constexpr,
+    EPS: tl.constexpr,
+    H_PER_CTA: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    head0 = group * H_PER_CTA
+    heads = (head0 + tl.arange(0, H_PER_CTA)).to(tl.int64)
+    cols = tl.arange(0, HALF_BLOCK)
+    col_valid = cols < HALF
+    valid = col_valid[None, :]
+    src_base = token * K_STRIDE + heads[:, None] * HEAD_DIM
+    x0 = tl.load(KRaw + src_base + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(KRaw + src_base + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sum_sq = tl.sum(x0 * x0 + x1 * x1, axis=1)
+    inv = libdevice.rsqrt(tl.div_rn(sum_sq, float(HEAD_DIM)) + EPS)[:, None]
+    w0 = tl.load(KW + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    w1 = tl.load(KW + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    y0_bf16 = _round(x0 * inv * w0)
+    y1_bf16 = _round(x1 * inv * w1)
+    y0 = y0_bf16.to(tl.float32)
+    y1 = y1_bf16.to(tl.float32)
+    rot_valid = cols < ROTARY_HALF
+    cs_base = token * CS_STRIDE
+    c = tl.load(CosSin + cs_base + cols, mask=rot_valid, other=1.0).to(tl.float32)[None, :]
+    s = tl.load(CosSin + cs_base + ROTARY_HALF + cols, mask=rot_valid, other=0.0).to(tl.float32)[None, :]
+    r0 = _round(_round(y0 * c).to(tl.float32) + _round((-y1) * s).to(tl.float32))
+    r1 = _round(_round(y1 * c).to(tl.float32) + _round(y0 * s).to(tl.float32))
+    out0 = tl.where(rot_valid[None, :], r0, y0_bf16)
+    out1 = tl.where(rot_valid[None, :], r1, y1_bf16)
+    k_base = (token * KV_HEADS + heads[:, None]) * HEAD_DIM
+    tl.store(KOut + k_base + cols[None, :], out0, mask=valid)
+    tl.store(KOut + k_base + HALF + cols[None, :], out1, mask=valid)
+    v_base = (token * KV_HEADS + heads[:, None]) * HALF
+    tl.store(VLoOut + v_base + cols[None, :], _round(x0 * inv), mask=valid)
+    tl.store(VHiOut + v_base + cols[None, :], _round(x1 * inv), mask=valid)
+
+
+@triton.jit
+def _q_gemma4_norm_rope(
+    QRaw,
+    QW,
+    CosSin,
+    QOut,
+    Q_STRIDE: tl.constexpr,
+    CS_STRIDE: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    ROTARY_HALF: tl.constexpr,
+    EPS: tl.constexpr,
+    H_PER_CTA: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    head0 = group * H_PER_CTA
+    heads = (head0 + tl.arange(0, H_PER_CTA)).to(tl.int64)
+    cols = tl.arange(0, HALF_BLOCK)
+    col_valid = cols < HALF
+    valid = col_valid[None, :]
+    src_base = token * Q_STRIDE + heads[:, None] * HEAD_DIM
+    x0 = tl.load(QRaw + src_base + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(QRaw + src_base + HALF + cols[None, :], mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sum_sq = tl.sum(x0 * x0 + x1 * x1, axis=1)
+    inv = libdevice.rsqrt(tl.div_rn(sum_sq, float(HEAD_DIM)) + EPS)[:, None]
+    w0 = tl.load(QW + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    w1 = tl.load(QW + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    y0_bf16 = _round(x0 * inv * w0)
+    y1_bf16 = _round(x1 * inv * w1)
+    y0 = y0_bf16.to(tl.float32)
+    y1 = y1_bf16.to(tl.float32)
+    rot_valid = cols < ROTARY_HALF
+    cs_base = token * CS_STRIDE
+    c = tl.load(CosSin + cs_base + cols, mask=rot_valid, other=1.0).to(tl.float32)[None, :]
+    s = tl.load(CosSin + cs_base + ROTARY_HALF + cols, mask=rot_valid, other=0.0).to(tl.float32)[None, :]
+    r0 = _round(_round(y0 * c).to(tl.float32) + _round((-y1) * s).to(tl.float32))
+    r1 = _round(_round(y1 * c).to(tl.float32) + _round(y0 * s).to(tl.float32))
+    out0 = tl.where(rot_valid[None, :], r0, y0_bf16)
+    out1 = tl.where(rot_valid[None, :], r1, y1_bf16)
+    dst_base = (token * Q_HEADS + heads[:, None]) * HEAD_DIM
+    tl.store(QOut + dst_base + cols[None, :], out0, mask=valid)
+    tl.store(QOut + dst_base + HALF + cols[None, :], out1, mask=valid)
+
+
+def _check_gemma4_cos_sin(cos_sin: torch.Tensor, tokens: int, head_dim: int, device: torch.device) -> int:
+    if (
+        not cos_sin.is_cuda
+        or cos_sin.device != device
+        or cos_sin.dtype != torch.bfloat16
+        or cos_sin.ndim != 2
+        or cos_sin.shape[0] != tokens
+        or cos_sin.shape[1] <= 0
+        or cos_sin.shape[1] % 2 != 0
+        or cos_sin.shape[1] > head_dim
+        or cos_sin.stride(0) < 0
+        or cos_sin.stride(1) != 1
+    ):
+        raise ValueError(
+            f"Gemma 4 fused head norm/RoPE requires CUDA BF16 cos_sin [tokens, 2*rotary_half] "
+            f"with 0 < rotary_half <= {head_dim // 2}, got {tuple(cos_sin.shape)} {cos_sin.dtype}"
+        )
+    return cos_sin.shape[1] // 2
+
+
+def qkv_gemma4_norm_rope(
+    projected_qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused zero-offset Q/K RMSNorm + NeoX RoPE + unscaled V RMSNorm from packed [Q, K, V]."""
+    if (
+        not projected_qkv.is_cuda
+        or projected_qkv.dtype != torch.bfloat16
+        or projected_qkv.ndim != 2
+        or projected_qkv.shape[1] != (q_heads + 2 * kv_heads) * head_dim
+        or projected_qkv.stride(1) != 1
+        or head_dim <= 0
+        or head_dim > _MAX_GEMMA4_HEAD_DIM
+        or head_dim % 2 != 0
+    ):
+        raise ValueError("qkv_gemma4_norm_rope requires contiguous CUDA BF16 packed [Q, K, V] with even head_dim <= 512")
+    tokens = projected_qkv.shape[0]
+    device = projected_qkv.device
+    rotary_half = _check_gemma4_cos_sin(cos_sin, tokens, head_dim, device)
+    half = head_dim // 2
+    half_block, heads_per_cta, num_warps = _gemma4_head_group_config(head_dim, q_heads, kv_heads)
+    q_out = torch.empty((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k_out = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_out = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    grid = (tokens, (q_heads + 2 * kv_heads) // heads_per_cta)
+    torch.library.wrap_triton(_qkv_gemma4_norm_rope)[grid](
+        projected_qkv,
+        q_weight,
+        k_weight,
+        cos_sin,
+        q_out,
+        k_out,
+        v_out,
+        projected_qkv.stride(0),
+        cos_sin.stride(0),
+        q_heads,
+        kv_heads,
+        head_dim,
+        half,
+        half_block,
+        rotary_half,
+        float(eps),
+        heads_per_cta,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
+    )
+    return q_out, k_out, v_out
+
+
+def qk_gemma4_norm_rope_keqv(
+    projected_qk: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused zero-offset Q/K RMSNorm + proportional RoPE + split unscaled V (k_eq_v) from packed [Q, K]."""
+    if (
+        not projected_qk.is_cuda
+        or projected_qk.dtype != torch.bfloat16
+        or projected_qk.ndim != 2
+        or projected_qk.shape[1] != (q_heads + kv_heads) * head_dim
+        or projected_qk.stride(1) != 1
+        or head_dim <= 0
+        or head_dim > _MAX_GEMMA4_HEAD_DIM
+        or head_dim % 2 != 0
+    ):
+        raise ValueError("qk_gemma4_norm_rope_keqv requires contiguous CUDA BF16 packed [Q, K] with even head_dim <= 512")
+    tokens = projected_qk.shape[0]
+    device = projected_qk.device
+    rotary_half = _check_gemma4_cos_sin(cos_sin, tokens, head_dim, device)
+    half = head_dim // 2
+    half_block, heads_per_cta, num_warps = _gemma4_head_group_config(head_dim, q_heads, kv_heads)
+    q_out = torch.empty((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k_out = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_lo_out = torch.empty((tokens, kv_heads, half), dtype=torch.bfloat16, device=device)
+    v_hi_out = torch.empty((tokens, kv_heads, half), dtype=torch.bfloat16, device=device)
+    grid = (tokens, (q_heads + kv_heads) // heads_per_cta)
+    torch.library.wrap_triton(_qk_gemma4_norm_rope_keqv)[grid](
+        projected_qk,
+        q_weight,
+        k_weight,
+        cos_sin,
+        q_out,
+        k_out,
+        v_lo_out,
+        v_hi_out,
+        projected_qk.stride(0),
+        cos_sin.stride(0),
+        q_heads,
+        kv_heads,
+        head_dim,
+        half,
+        half_block,
+        rotary_half,
+        float(eps),
+        heads_per_cta,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
+    )
+    return q_out, k_out, v_lo_out, v_hi_out
+
+
+def k_gemma4_norm_rope_keqv(
+    k_raw: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    *,
+    kv_heads: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused zero-offset K RMSNorm + proportional RoPE + split unscaled V (k_eq_v) for tiled Pass 1."""
+    if (
+        not k_raw.is_cuda
+        or k_raw.dtype != torch.bfloat16
+        or k_raw.ndim != 2
+        or k_raw.shape[1] != kv_heads * head_dim
+        or k_raw.stride(1) != 1
+        or head_dim <= 0
+        or head_dim > _MAX_GEMMA4_HEAD_DIM
+        or head_dim % 2 != 0
+    ):
+        raise ValueError("k_gemma4_norm_rope_keqv requires contiguous CUDA BF16 K [tokens, kv_heads*head_dim]")
+    tokens = k_raw.shape[0]
+    device = k_raw.device
+    rotary_half = _check_gemma4_cos_sin(cos_sin, tokens, head_dim, device)
+    half = head_dim // 2
+    half_block, heads_per_cta, num_warps = _gemma4_head_group_config(head_dim, kv_heads)
+    k_out = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_lo_out = torch.empty((tokens, kv_heads, half), dtype=torch.bfloat16, device=device)
+    v_hi_out = torch.empty((tokens, kv_heads, half), dtype=torch.bfloat16, device=device)
+    grid = (tokens, kv_heads // heads_per_cta)
+    torch.library.wrap_triton(_k_gemma4_norm_rope_keqv)[grid](
+        k_raw,
+        k_weight,
+        cos_sin,
+        k_out,
+        v_lo_out,
+        v_hi_out,
+        k_raw.stride(0),
+        cos_sin.stride(0),
+        kv_heads,
+        head_dim,
+        half,
+        half_block,
+        rotary_half,
+        float(eps),
+        heads_per_cta,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
+    )
+    return k_out, v_lo_out, v_hi_out
+
+
+def q_gemma4_norm_rope(
+    q_raw: torch.Tensor,
+    q_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    *,
+    q_heads: int,
+    head_dim: int,
+    eps: float,
+) -> torch.Tensor:
+    """Fused zero-offset Q RMSNorm + proportional RoPE for tiled Pass 2."""
+    if (
+        not q_raw.is_cuda
+        or q_raw.dtype != torch.bfloat16
+        or q_raw.ndim != 2
+        or q_raw.shape[1] != q_heads * head_dim
+        or q_raw.stride(1) != 1
+        or head_dim <= 0
+        or head_dim > _MAX_GEMMA4_HEAD_DIM
+        or head_dim % 2 != 0
+    ):
+        raise ValueError("q_gemma4_norm_rope requires contiguous CUDA BF16 Q [tokens, q_heads*head_dim]")
+    tokens = q_raw.shape[0]
+    device = q_raw.device
+    rotary_half = _check_gemma4_cos_sin(cos_sin, tokens, head_dim, device)
+    half = head_dim // 2
+    half_block, heads_per_cta, num_warps = _gemma4_head_group_config(head_dim, q_heads)
+    q_out = torch.empty((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    grid = (tokens, q_heads // heads_per_cta)
+    torch.library.wrap_triton(_q_gemma4_norm_rope)[grid](
+        q_raw,
+        q_weight,
+        cos_sin,
+        q_out,
+        q_raw.stride(0),
+        cos_sin.stride(0),
+        q_heads,
+        head_dim,
+        half,
+        half_block,
+        rotary_half,
+        float(eps),
+        heads_per_cta,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
+    )
+    return q_out
