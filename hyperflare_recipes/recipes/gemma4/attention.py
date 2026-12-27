@@ -8,6 +8,10 @@ from typing import NamedTuple
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.head_norm_rope import (
+    qk_gemma4_norm_rope_keqv,
+    qkv_gemma4_norm_rope,
+)
 from hyperflare_recipes.components.image_sliding_attention import PreparedImageSlidingAttention
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
@@ -121,14 +125,48 @@ class PreparedAttention:
             return declaration_tensor(examples, "attention." + role, shape, dtype, source.device)
 
         self.q_norm = weights["q_norm"]
-        self.q_raw = zeros("q_raw", (tokens, self.heads * self.dim))
         self.q = zeros("q", (tokens, self.heads, self.dim))
         self.attended = zeros("attended", (tokens, self.heads * self.dim))
         self.partial_output = zeros("partial_output", (tokens, config.hidden))
         self.output = zeros("output", (tokens, config.hidden))
-        self.q_proj = prepare_projection(
-            source, weights["q_proj"], self.q_raw, session=session, name=name + ".q_proj", workspace=workspace
-        )
+        self.qkv_proj = None
+        self.qk_proj = None
+        self.q_proj = None
+        self.k_proj = None
+        self.v_proj = None
+        if "qkv_proj" in weights:
+            self.k_norm = weights["k_norm"]
+            self.qkv_raw = zeros("qkv_raw", (tokens, (self.heads + 2 * self.kv_heads) * self.dim))
+            self.key = zeros("key", (tokens, self.kv_heads, self.dim))
+            self.qkv_proj = prepare_projection(
+                source, weights["qkv_proj"], self.qkv_raw, session=session, name=name + ".qkv_proj", workspace=workspace
+            )
+        elif "qk_proj" in weights:
+            self.k_norm = weights["k_norm"]
+            self.qk_raw = zeros("qk_raw", (tokens, (self.heads + self.kv_heads) * self.dim))
+            self.key = zeros("key", (tokens, self.kv_heads, self.dim))
+            self.qk_proj = prepare_projection(
+                source, weights["qk_proj"], self.qk_raw, session=session, name=name + ".qk_proj", workspace=workspace
+            )
+        else:
+            self.q_raw = zeros("q_raw", (tokens, self.heads * self.dim))
+            self.q_proj = prepare_projection(
+                source, weights["q_proj"], self.q_raw, session=session, name=name + ".q_proj", workspace=workspace
+            )
+            if not self.shared_kv:
+                self.k_norm = weights["k_norm"]
+                self.k_raw = zeros("k_raw", (tokens, self.kv_heads * self.dim))
+                self.key = zeros("key", (tokens, self.kv_heads, self.dim))
+                self.k_proj = prepare_projection(
+                    source, weights["k_proj"], self.k_raw, session=session, name=name + ".k_proj", workspace=workspace
+                )
+                if "v_proj" in weights:
+                    self.v_raw = zeros("v_raw", (tokens, self.kv_heads * self.dim))
+                    self.v_proj = prepare_projection(
+                        source, weights["v_proj"], self.v_raw, session=session, name=name + ".v_proj", workspace=workspace
+                    )
+                else:
+                    self.v_raw = self.k_raw
         self.o_proj = prepare_projection(
             self.attended,
             weights["o_proj"],
@@ -145,23 +183,6 @@ class PreparedAttention:
             coordinator=coordinator,
             name=name + ".reduce",
         )
-
-        self.k_proj = None
-        self.v_proj = None
-        if not self.shared_kv:
-            self.k_norm = weights["k_norm"]
-            self.k_raw = zeros("k_raw", (tokens, self.kv_heads * self.dim))
-            self.key = zeros("key", (tokens, self.kv_heads, self.dim))
-            self.k_proj = prepare_projection(
-                source, weights["k_proj"], self.k_raw, session=session, name=name + ".k_proj", workspace=workspace
-            )
-            if "v_proj" in weights:
-                self.v_raw = zeros("v_raw", (tokens, self.kv_heads * self.dim))
-                self.v_proj = prepare_projection(
-                    source, weights["v_proj"], self.v_raw, session=session, name=name + ".v_proj", workspace=workspace
-                )
-            else:
-                self.v_raw = self.k_raw
 
         self.staging = None
         self.staged_pages = None
@@ -375,7 +396,7 @@ class PreparedAttention:
                     tuning_page_count=int(pool.memory_capacity[1].item()),
                 )
 
-        for projection in (self.q_proj, self.o_proj, self.k_proj, self.v_proj):
+        for projection in (self.qkv_proj, self.qk_proj, self.q_proj, self.o_proj, self.k_proj, self.v_proj):
             if projection is not None:
                 projection.functional(session=session)
         self.reduce.functional(session=session)
@@ -411,11 +432,18 @@ class PreparedAttention:
             if operation is not None:
                 setattr(self, field, operation.functional(session=session, page_table=None,
                     cache_seqlens=None, cu_seqlens_q=None))
-        for field in ("q_raw", "q", "attended", "partial_output", "output", "k_raw", "key",
+        for field in ("qkv_raw", "qk_raw", "q_raw", "q", "attended", "partial_output", "output", "k_raw", "key",
                       "v_raw", "value", "value_lo", "value_hi",
                       "attended_lo", "attended_hi", "image_span_end", "row_request"):
             if hasattr(self, field):
                 setattr(self, field, None)
+
+    @staticmethod
+    def _pack_cos_sin(cos, sin):
+        if sin is None:
+            return cos
+        half = cos.shape[-1] // 2
+        return torch.cat((cos[:, :half], sin[:, :half]), dim=-1)
 
     def _project_kv(self, source, cos, sin, tokens):
         k_raw = self.k_proj(source)
@@ -440,13 +468,60 @@ class PreparedAttention:
         row_request=None,
     ):
         tokens = source.shape[0]
-        raw = self.q_proj(source)
-        q = rms_norm(raw.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
-        query = apply_rotary_pos_emb(q, cos, sin)
+        qkv_proj = getattr(self, "qkv_proj", None)
+        qk_proj = getattr(self, "qk_proj", None)
+        key = value = lo = hi = None
+        if qkv_proj is not None and source.is_cuda:
+            cos_sin = self._pack_cos_sin(cos, sin)
+            query, key, value = qkv_gemma4_norm_rope(
+                qkv_proj(source),
+                self.q_norm,
+                self.k_norm,
+                cos_sin,
+                q_heads=self.heads,
+                kv_heads=self.kv_heads,
+                head_dim=self.dim,
+                eps=self.eps,
+            )
+        elif qk_proj is not None and source.is_cuda:
+            cos_sin = self._pack_cos_sin(cos, sin)
+            query, key, lo, hi = qk_gemma4_norm_rope_keqv(
+                qk_proj(source),
+                self.q_norm,
+                self.k_norm,
+                cos_sin,
+                q_heads=self.heads,
+                kv_heads=self.kv_heads,
+                head_dim=self.dim,
+                eps=self.eps,
+            )
+        else:
+            if sin is None:
+                half = cos.shape[-1] // 2
+                c_part, s_part = cos[:, :half], cos[:, half:]
+                if half * 2 < self.dim:
+                    pad_c = torch.ones((cos.shape[0], self.dim // 2 - half), dtype=cos.dtype, device=cos.device)
+                    pad_s = torch.zeros((cos.shape[0], self.dim // 2 - half), dtype=cos.dtype, device=cos.device)
+                    c_part = torch.cat((c_part, pad_c), dim=-1)
+                    s_part = torch.cat((s_part, pad_s), dim=-1)
+                cos = torch.cat((c_part, c_part), dim=-1)
+                sin = torch.cat((s_part, s_part), dim=-1)
+            raw = (
+                self.q_proj(source)
+                if self.q_proj is not None
+                else (
+                    qkv_proj(source)[:, : self.heads * self.dim]
+                    if qkv_proj is not None
+                    else qk_proj(source)[:, : self.heads * self.dim]
+                )
+            )
+            q = rms_norm(raw.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
+            query = apply_rotary_pos_emb(q, cos, sin)
         if self.is_sliding:
             if self.mode in ("prefill", "extend"):
                 if not self.shared_kv:
-                    key, value = self._project_kv(source, cos, sin, tokens)
+                    if key is None:
+                        key, value = self._project_kv(source, cos, sin, tokens)
                     staged_key, staged_value = self.staging(key, value, metadata=metadata)
                 else:
                     staged_key, staged_value = sliding_donor[0], sliding_donor[1]
@@ -481,7 +556,8 @@ class PreparedAttention:
                     sliding_donor[:] = [staged_key, staged_value]
             else:
                 if not self.shared_kv:
-                    key, value = self._project_kv(source, cos, sin, tokens)
+                    if key is None:
+                        key, value = self._project_kv(source, cos, sin, tokens)
                 elif self.frozen_kv:
                     key = torch.empty((tokens, self.kv_heads, self.dim), dtype=query.dtype, device=query.device)
                     value = key
@@ -497,9 +573,11 @@ class PreparedAttention:
                     commit_circular_kv(key, value, self.history_key, self.history_value, metadata, metadata.lengths)
         else:
             if not self.shared_kv:
-                key, value = self._project_kv(source, cos, sin, tokens)
-                half_dim = self.dim // 2
-                lo, hi = value[:, :, :half_dim].contiguous(), value[:, :, half_dim:].contiguous()
+                if lo is None:
+                    if key is None:
+                        key, value = self._project_kv(source, cos, sin, tokens)
+                    half_dim = self.dim // 2
+                    lo, hi = value[:, :, :half_dim].contiguous(), value[:, :, half_dim:].contiguous()
                 self.writer_v(lo, hi, cache_metadata.slots)
                 self.writer_k(key, hi, cache_metadata.slots)
             arguments = dict(page_table=metadata.page_table, cache_seqlens=cache_metadata.lengths,

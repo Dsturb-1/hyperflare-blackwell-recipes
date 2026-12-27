@@ -107,6 +107,24 @@ def _default_parameters() -> Gemma4Parameters:
     return replace(RECIPE.parameters, speculation=None)
 
 
+def _resolve_prefill_capacities(
+    prefill_chunk_size: int,
+    extra_prefill_capacities: tuple[int, ...] = (),
+) -> tuple[int, ...]:
+    base = prefill_capacities(prefill_chunk_size)
+    if not extra_prefill_capacities:
+        return base
+    extra: list[int] = []
+    for cap in extra_prefill_capacities:
+        if type(cap) is not int or cap <= 0 or cap % 64 != 0:
+            raise ValueError(
+                f"extra_prefill_capacities entries must be positive multiples of 64, got {cap!r}"
+            )
+        if cap <= prefill_chunk_size and cap not in base and cap not in extra:
+            extra.append(cap)
+    return tuple(sorted((*base, *extra)))
+
+
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     parameters: Gemma4Parameters = field(default_factory=_default_parameters)
@@ -118,6 +136,7 @@ class PreparationConfig(BasePreparationConfig):
     draft_checkpoint: Path | str | None = None
     draft_is_embedded: bool = False
     draft_source: tuple[str, str] | None = None
+    packed_prefill_candidates: tuple[tuple[int, int, int], ...] | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -129,11 +148,13 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        kwargs = {} if self.packed_prefill_candidates is None else {"candidates": self.packed_prefill_candidates}
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=request_capacity(self.max_active),
             prefill_chunk_size=self.prefill_chunk_size,
+            **kwargs,
         )
 
     @property
@@ -358,7 +379,30 @@ def _collective_runtimes(
 
 @with_autotune_effort
 @torch.no_grad()
-def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_storage=None):
+def prepare_rank(
+    snapshot,
+    config,
+    *,
+    rank=0,
+    group=None,
+    progress=None,
+    core_storage=None,
+    model_config=None,
+    decoder_cls=PreparedDecoder,
+    resume_cls=SoftcappedResume,
+    generation_cls=PreparedGeneration,
+    extra_buffers_fn=None,
+    extra_prefill_fields=(),
+    decoder_extra_kwargs_fn=None,
+    contract_prepare=prepare_contract,
+    identity_extra=None,
+    workload_schema: str = "gemma4",
+    numerical_policy: str = "default",
+    sampling_defaults=None,
+    finalize_server_config=None,
+    fuse_bf16_qkv: bool = False,
+    extra_prefill_capacities: tuple[int, ...] = (),
+):
     from .recipe import RECIPE
 
     snapshot = Path(snapshot).resolve()
@@ -403,6 +447,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             draft_checkpoint=draft_checkpoint,
             language_model_only=config.language_model_only or config.image_concurrency == 0,
             include_audio=config.audio_enabled,
+            config=model_config,
+            fuse_bf16_qkv=fuse_bf16_qkv,
         )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -501,6 +547,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             identity_payload["audio"] = True
         if config.kv_cache_dtype != "fp8":
             identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
+        if identity_extra:
+            identity_payload.update(identity_extra)
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
@@ -508,8 +556,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             tuning_replica=config.tuning_replica,
             device=device,
             checkpoint=identity,
-            workload_schema="gemma4",
-            numerical_policy="default",
+            workload_schema=workload_schema,
+            numerical_policy=numerical_policy,
             coordinator=coordinator,
             headroom_bytes=config.headroom_bytes,
             benchmark_storage=core_storage,
@@ -524,8 +572,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         examples = {}
         arena = ScratchArena(device)
         session.register_scratch(arena)
+        extra_buffers = {} if extra_buffers_fn is None else dict(extra_buffers_fn(tokens, device))
         buffers = dict(
             inputs.buffers(),
+            **extra_buffers,
             **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing,
@@ -594,7 +644,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         coordinator=coordinator,
     )
     forwards, signatures = {}, {}
-    prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
+    prefill_sizes = _resolve_prefill_capacities(config.prefill_chunk_size, extra_prefill_capacities)
+    batch_sizes = batch_capacities(config.max_active)
     terminal_capacities = set(
         terminal_prefill_capacities(prefill_sizes, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
     )
@@ -616,6 +667,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
+            if extra_prefill_fields and kind in ("prefill", "terminal_prefill", "scored_prefill"):
+                fields = (*fields, *extra_prefill_fields)
             forwards[name] = forward
             signatures[name] = GraphSignature(
                 kind,
@@ -727,7 +780,12 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         m = Metadata.allocate(capacity, rows, blocks, device)
                         scratch = Scratch.allocate(capacity, rows, weights.config, shard=shard, device=device, examples=examples)
-                        decoder = PreparedDecoder(
+                        decoder_extra = (
+                            {}
+                            if decoder_extra_kwargs_fn is None
+                            else dict(decoder_extra_kwargs_fn(extra_buffers, mode))
+                        )
+                        decoder = decoder_cls(
                             mode_weights,
                             scratch,
                             m,
@@ -744,6 +802,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             sample=sample,
                             vision=vision_state,
                             audio=audio_state,
+                            **decoder_extra,
                         )
                         validate_prefill = None
                         if mode == "prefill":
@@ -762,7 +821,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             pool=pool,
                             validate_prefill=validate_prefill,
                         )
-                        forward = PreparedGeneration(
+                        forward = generation_cls(
                             decoder,
                             batch,
                             completion,
@@ -811,7 +870,12 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     device=device,
                     examples=examples,
                 )
-                decoder = PreparedDecoder(
+                decoder_extra = (
+                    {}
+                    if decoder_extra_kwargs_fn is None
+                    else dict(decoder_extra_kwargs_fn(extra_buffers, "prefill"))
+                )
+                decoder = decoder_cls(
                     mode_weights,
                     scratch,
                     m,
@@ -826,9 +890,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     workspace=arena,
                     examples=examples,
                     sample=True,
+                    **decoder_extra,
                 )
                 batch = PreparedBatch(inputs, requests, m, mode="prefill", shard=weights.shard, pool=pool)
-                forward = PreparedGeneration(
+                forward = generation_cls(
                     decoder,
                     batch,
                     completion,
@@ -958,7 +1023,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             suffix = "-no-mtp" if drafting and not enabled else ""
             for capacity in reversed(batch_sizes):
                 name = f"resume{capacity}" + suffix
-                forward = SoftcappedResume(
+                forward = resume_cls(
                     mode_weights,
                     requests,
                     pool,
@@ -1083,9 +1148,9 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             eos_token_ids=eos_ids,
             image_spec=gemma4_image_spec(snapshot) if vision_state is not None else None,
         ),
-        sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+        sampling_defaults=RECIPE.sampling_defaults.as_dict() if sampling_defaults is None else sampling_defaults,
         assets=assets,
-        model_contract=prepare_contract(
+        model_contract=contract_prepare(
             signatures,
             buffers,
             pool,
@@ -1099,6 +1164,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             config=weights.config,
         ),
     )
+    if finalize_server_config is not None:
+        finalize_server_config(server_config, assets, snapshot, config)
     if drafting:
         server_config.update(
             speculative_widths=config.speculative_widths,
@@ -1202,6 +1269,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             audio_inputs,
             audio_prefill,
             audio_owners,
+            *extra_buffers.values(),
         ),
     )
 

@@ -677,6 +677,14 @@ class ModelConfig:
         double_wide = bool(self.text.get("use_double_wide_mlp", False)) and self.is_kv_shared(layer)
         return self.text["intermediate_size"] * (2 if double_wide else 1)
 
+    def rotary_active_pairs(self, layer_type: str) -> int:
+        dim = self.text["head_dim"] if layer_type == "sliding_attention" else self.text["global_head_dim"]
+        spec = self.text["rope_parameters"][layer_type]
+        if spec["rope_type"] == "proportional":
+            proportion = float(spec.get("partial_rotary_factor", 1.0))
+            return int(proportion * dim // 2)
+        return dim // 2
+
     def rotary_inverse(self, layer_type: str, device):
         import torch
 

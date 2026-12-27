@@ -9,9 +9,12 @@ import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.head_norm_rope import rotary_cos_sin
 from hyperflare_recipes.components.image_sliding_attention import compute_image_sliding_spans
+from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.window_attention import commit_circular_kv
 
@@ -89,6 +92,8 @@ class PreparedLayer:
         k_descale: torch.Tensor,
         frozen_kv: bool = False,
         image_token: int | None = None,
+        full_prefill_attn_factory=None,
+        use_prepared_rms_norm: bool = False,
     ):
         self.index = index
         self.config = config
@@ -108,27 +113,46 @@ class PreparedLayer:
             return declaration_tensor(examples, "layer." + role, shape, dtype, source.device)
 
         self.normed = source
-        self.self_attn = PreparedAttention(
-            index,
-            weights,
-            config,
-            self.normed,
-            metadata,
-            pool,
-            shard=shard,
-            runtime=runtime,
-            coordinator=coordinator,
-            mode=mode,
-            session=session,
-            name=name + ".self_attn",
-            workspace=workspace,
-            examples=examples,
-            cache_metadata=cache_metadata,
-            unit_scale=unit_scale,
-            k_descale=k_descale,
-            frozen_kv=frozen_kv,
-            image_token=image_token,
-        )
+        if not self.is_sliding and mode == "prefill" and full_prefill_attn_factory is not None:
+            self.self_attn = full_prefill_attn_factory(
+                index,
+                weights,
+                config,
+                self.normed,
+                metadata,
+                pool,
+                shard=shard,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".self_attn",
+                workspace=workspace,
+                examples=examples,
+                cache_metadata=cache_metadata,
+                unit_scale=unit_scale,
+            )
+        else:
+            self.self_attn = PreparedAttention(
+                index,
+                weights,
+                config,
+                self.normed,
+                metadata,
+                pool,
+                shard=shard,
+                runtime=runtime,
+                coordinator=coordinator,
+                mode=mode,
+                session=session,
+                name=name + ".self_attn",
+                workspace=workspace,
+                examples=examples,
+                cache_metadata=cache_metadata,
+                unit_scale=unit_scale,
+                k_descale=k_descale,
+                frozen_kv=frozen_kv,
+                image_token=image_token,
+            )
 
         self.gate_out = zeros("gate_out", (tokens, inter))
         self.up_out = zeros("up_out", (tokens, inter))
@@ -198,6 +222,50 @@ class PreparedLayer:
                 workspace=workspace,
             )
 
+        self.input_norm = None
+        self.post_attn_norm = None
+        self.pre_ffn_norm = None
+        self.post_ffn_norm = None
+        if use_prepared_rms_norm and self.normed.is_cuda:
+            norm_out = zeros("rms_norm_out", (tokens, config.hidden))
+            self.input_norm = PreparedRMSNorm(
+                self.normed,
+                self.input_layernorm,
+                norm_out,
+                eps=self.eps,
+                zero_centered=False,
+                session=session,
+                name=name + ".input_norm",
+            ).functional()
+            self.post_attn_norm = PreparedRMSNorm(
+                self.normed,
+                self.post_attention_layernorm,
+                norm_out,
+                eps=self.eps,
+                zero_centered=False,
+                session=session,
+                name=name + ".post_attn_norm",
+            ).functional()
+            self.pre_ffn_norm = PreparedRMSNorm(
+                self.normed,
+                self.pre_feedforward_layernorm,
+                norm_out,
+                eps=self.eps,
+                zero_centered=False,
+                session=session,
+                name=name + ".pre_ffn_norm",
+            ).functional()
+            self.post_ffn_norm = PreparedRMSNorm(
+                self.normed,
+                self.post_feedforward_layernorm,
+                norm_out,
+                eps=self.eps,
+                zero_centered=False,
+                session=session,
+                name=name + ".post_ffn_norm",
+            ).functional()
+            del norm_out
+
         for projection in (self.gate_proj, self.up_proj, self.down_proj, self.ple_gate,
                            getattr(self, "ple_proj", None)):
             if projection is not None:
@@ -209,6 +277,26 @@ class PreparedLayer:
                       "ple_gate_out", "ple_act", "ple_out"):
             if hasattr(self, field):
                 setattr(self, field, None)
+
+    def apply_input_norm(self, x: torch.Tensor) -> torch.Tensor:
+        if self.input_norm is not None:
+            return self.input_norm(x)
+        return rms_norm(x, self.input_layernorm, self.eps)
+
+    def apply_post_attn_norm(self, x: torch.Tensor) -> torch.Tensor:
+        if self.post_attn_norm is not None:
+            return self.post_attn_norm(x)
+        return rms_norm(x, self.post_attention_layernorm, self.eps)
+
+    def apply_pre_ffn_norm(self, x: torch.Tensor) -> torch.Tensor:
+        if self.pre_ffn_norm is not None:
+            return self.pre_ffn_norm(x)
+        return rms_norm(x, self.pre_feedforward_layernorm, self.eps)
+
+    def apply_post_ffn_norm(self, x: torch.Tensor) -> torch.Tensor:
+        if self.post_ffn_norm is not None:
+            return self.post_ffn_norm(x)
+        return rms_norm(x, self.post_feedforward_layernorm, self.eps)
 
     def __call__(
         self,
@@ -226,7 +314,7 @@ class PreparedLayer:
         row_request=None,
     ):
         residual = hidden_states
-        normalized = rms_norm(residual, self.input_layernorm, self.eps)
+        normalized = self.apply_input_norm(residual)
         attn_out = self.self_attn(
             normalized,
             cos,
@@ -239,9 +327,9 @@ class PreparedLayer:
             image_span_end=image_span_end,
             row_request=row_request,
         )
-        hidden_states = residual + rms_norm(attn_out, self.post_attention_layernorm, self.eps)
+        hidden_states = residual + self.apply_post_attn_norm(attn_out)
         residual = hidden_states
-        normalized = rms_norm(residual, self.pre_feedforward_layernorm, self.eps)
+        normalized = self.apply_pre_ffn_norm(residual)
         gate, up = self.gate_proj(normalized), self.up_proj(normalized)
         activation = torch.nn.functional.gelu(gate, approximate="tanh") * up
         mlp_out = self.mlp_reduce(self.down_proj(activation))
@@ -249,7 +337,7 @@ class PreparedLayer:
             h_1 = rms_norm(mlp_out, self.post_feedforward_layernorm_1, self.eps)
             h_2 = self.moe(residual, num_valid_tokens=metadata.live_counts[:1])
             mlp_out = h_1 + h_2
-        hidden_states = residual + rms_norm(mlp_out, self.post_feedforward_layernorm, self.eps)
+        hidden_states = residual + self.apply_post_ffn_norm(mlp_out)
         if self.ple_gate is not None and ple_input is not None:
             residual = hidden_states
             activation = torch.nn.functional.gelu(self.ple_gate(residual), approximate="tanh") * ple_input
@@ -322,9 +410,16 @@ class PreparedDecoder:
         vision=None,
         audio=None,
         defer_sliding: bool | None = None,
+        full_prefill_attn_factory=None,
+        create_head: bool = True,
+        layer_tokens: int | None = None,
+        use_prepared_rms_norm: bool = False,
+        use_compact_rope: bool = False,
     ):
         if not sample and mode != "prefill":
             raise ValueError("Gemma 4 non-sampling decoder requires prefill mode")
+        if layer_tokens is not None and (mode != "prefill" or type(layer_tokens) is not int or layer_tokens <= 0):
+            raise ValueError("Gemma 4 layer_tokens override requires a positive integer in prefill mode")
         self.defer_sliding = mode == "verify" if defer_sliding is None else bool(defer_sliding)
         if self.defer_sliding and mode not in ("verify", "extend"):
             raise ValueError("deferred circular sliding KV commits require verify or extend mode")
@@ -345,6 +440,8 @@ class PreparedDecoder:
         self.softcap = config.final_logit_softcapping
         device = scratch.activations.device
         tokens = scratch.activations.shape[0]
+        if layer_tokens is not None and layer_tokens > tokens:
+            raise ValueError(f"Gemma 4 layer_tokens ({layer_tokens}) exceeds graph tokens ({tokens})")
 
         self.cache_metadata = cache_bindings(metadata)
         self.embedding = PreparedEmbedding(
@@ -384,9 +481,36 @@ class PreparedDecoder:
             self.ple_input_scale = persistent_copy(torch.tensor(config.hidden**-0.5, dtype=torch.bfloat16, device=device))
             self.ple_combine_scale = persistent_copy(torch.tensor(math.sqrt(2.0) ** -1, dtype=torch.bfloat16, device=device))
 
+        self.use_compact_rope = bool(use_compact_rope)
         self.sliding_inv_freq = persistent_copy(config.rotary_inverse("sliding_attention", device))
         self.full_inv_freq = persistent_copy(config.rotary_inverse("full_attention", device))
+        sliding_pairs = config.rotary_active_pairs("sliding_attention")
+        full_pairs = config.rotary_active_pairs("full_attention")
+        self.sliding_rotary_inv_freq = (
+            self.sliding_inv_freq
+            if sliding_pairs == self.sliding_inv_freq.shape[0]
+            else persistent_copy(self.sliding_inv_freq[:sliding_pairs].contiguous())
+        )
+        self.full_rotary_inv_freq = (
+            self.full_inv_freq
+            if full_pairs == self.full_inv_freq.shape[0]
+            else persistent_copy(self.full_inv_freq[:full_pairs].contiguous())
+        )
         unit_scale, sliding_descale, full_descale = attention_descales(config, device)
+
+        if layer_tokens is not None and layer_tokens < tokens:
+            layer_source = scratch.normalized[:layer_tokens]
+            layer_metadata = Metadata.allocate(
+                layer_tokens,
+                metadata.starts.numel(),
+                metadata.page_table.shape[1],
+                device,
+            )
+            layer_cache_metadata = cache_bindings(layer_metadata)
+        else:
+            layer_source = scratch.normalized
+            layer_metadata = metadata
+            layer_cache_metadata = self.cache_metadata
 
         self.layers = []
         for index, layer_weights in enumerate(weights.layers):
@@ -396,8 +520,8 @@ class PreparedDecoder:
                     index,
                     layer_weights,
                     config,
-                    scratch.normalized,
-                    metadata,
+                    layer_source,
+                    layer_metadata,
                     pool,
                     shard=weights.shard,
                     runtime=runtime,
@@ -407,10 +531,12 @@ class PreparedDecoder:
                     name=f"{name}.layer{index}",
                     workspace=workspace,
                     examples=examples,
-                    cache_metadata=self.cache_metadata,
+                    cache_metadata=layer_cache_metadata,
                     unit_scale=unit_scale,
                     k_descale=descale,
                     image_token=self.image_attention_token,
+                    full_prefill_attn_factory=full_prefill_attn_factory,
+                    use_prepared_rms_norm=use_prepared_rms_norm,
                 )
             )
 
@@ -426,7 +552,7 @@ class PreparedDecoder:
                 name=name + ".prompt",
             )
         )
-        if self.sample:
+        if self.sample and create_head:
             self.head = PreparedVocabularyProjection(
                 scratch.hidden,
                 weights.head,
@@ -457,19 +583,36 @@ class PreparedDecoder:
     def release_outputs(self):
         self.scratch = None
 
+    def _run_prompt_scoring(self, normalized: torch.Tensor) -> None:
+        for start, count, projection, reduction in self.scoring.parts:
+            scores = projection(normalized[start:start + count])
+            softcap_logits(scores, self.softcap)
+            reduction(scores)
+
+    def _project_sampled_logits(self, sampled: torch.Tensor) -> torch.Tensor:
+        logits = self.head(sampled)
+        softcap_logits(logits, self.softcap)
+        return logits
+
     def __call__(self, metadata):
         m = metadata
         cache_metadata = cache_bindings(m)
         tokens = m.token_ids.numel()
-        pos = m.positions.clamp_min(0).float()[:, None]
+        if getattr(self, "use_compact_rope", False):
+            sliding_cos = rotary_cos_sin(m.positions, self.sliding_rotary_inv_freq)
+            sliding_sin = None
+            full_cos = rotary_cos_sin(m.positions, self.full_rotary_inv_freq)
+            full_sin = None
+        else:
+            pos = m.positions.clamp_min(0).float()[:, None]
 
-        s_freq = pos * self.sliding_inv_freq[None, :]
-        s_emb = torch.cat((s_freq, s_freq), dim=-1)
-        sliding_cos, sliding_sin = s_emb.cos().bfloat16(), s_emb.sin().bfloat16()
+            s_freq = pos * self.sliding_inv_freq[None, :]
+            s_emb = torch.cat((s_freq, s_freq), dim=-1)
+            sliding_cos, sliding_sin = s_emb.cos().bfloat16(), s_emb.sin().bfloat16()
 
-        f_freq = pos * self.full_inv_freq[None, :]
-        f_emb = torch.cat((f_freq, f_freq), dim=-1)
-        full_cos, full_sin = f_emb.cos().bfloat16(), f_emb.sin().bfloat16()
+            f_freq = pos * self.full_inv_freq[None, :]
+            f_emb = torch.cat((f_freq, f_freq), dim=-1)
+            full_cos, full_sin = f_emb.cos().bfloat16(), f_emb.sin().bfloat16()
 
         hidden = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1]) * self.embed_scale
         staged_positions = staged_image_span_end = row_request = None
@@ -528,17 +671,15 @@ class PreparedDecoder:
 
         if not self.sample and self.scoring is None:
             return None, None, None, None
-        normalized = rms_norm(hidden, self.weights.norm, self.eps)
         if self.scoring is not None:
-            for start, count, projection, reduction in self.scoring.parts:
-                scores = projection(normalized[start:start + count])
-                softcap_logits(scores, self.softcap)
-                reduction(scores)
-        if not self.sample:
-            return None, None, None, None
-        sampled = normalized[m.sample_indices]
-        logits = self.head(sampled)
-        softcap_logits(logits, self.softcap)
+            normalized = rms_norm(hidden, self.weights.norm, self.eps)
+            self._run_prompt_scoring(normalized)
+            if not self.sample:
+                return None, None, None, None
+            sampled = normalized[m.sample_indices]
+        else:
+            sampled = rms_norm(hidden[m.sample_indices], self.weights.norm, self.eps)
+        logits = self._project_sampled_logits(sampled)
         return sampled, logits, deferred_sliding, None
 
     @staticmethod
