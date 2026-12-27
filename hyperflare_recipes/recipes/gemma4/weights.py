@@ -225,15 +225,24 @@ class ModelWeights:
         progress=None,
         draft_checkpoint=None,
         language_model_only=False,
+        config: ModelConfig | None = None,
+        fuse_bf16_qkv: bool = False,
     ):
-        config = ModelConfig.load(manifest.snapshot)
+        config = ModelConfig.load(manifest.snapshot) if config is None else config
         if draft_checkpoint is not None:
             config = replace(config, draft=DraftConfig.load(draft_checkpoint, config))
         config.validate_shard(shard)
         prefix = config.text_prefix
         v0, v1, local_vocab = config.vocabulary_partition(shard)
         before = allocated_tensor_bytes(device)
-        with Gemma4WeightLoader(manifest, device, config=config, shard=shard, progress=progress) as loader:
+        with Gemma4WeightLoader(
+            manifest,
+            device,
+            config=config,
+            shard=shard,
+            progress=progress,
+            fuse_bf16_qkv=fuse_bf16_qkv,
+        ) as loader:
             embedding, norm = loader.load_tensors((f"{prefix}.embed_tokens.weight", f"{prefix}.norm.weight"))
             if embedding.dtype != torch.bfloat16 or embedding.shape != (config.vocabulary, config.hidden):
                 raise ValueError("Gemma 4 requires a BF16 embedding matching the configured vocabulary and hidden_size")
@@ -287,14 +296,63 @@ class VisionWeightLoader(DirectWeightLoader):
 
 
 class Gemma4WeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, config: ModelConfig, shard: TensorParallelShard, progress=None):
+    def __init__(
+        self,
+        manifest,
+        device,
+        *,
+        config: ModelConfig,
+        shard: TensorParallelShard,
+        progress=None,
+        fuse_bf16_qkv: bool = False,
+    ):
         self.config = config
         self.shard = shard
         self.quantization = config.quantization
+        self.fuse_bf16_qkv = bool(fuse_bf16_qkv)
         prefixes = [config.text_prefix + "."]
         if any(name.startswith("lm_head.") for name in manifest.tensors):
             prefixes.append("lm_head.")
         super().__init__(manifest, device, prefixes=tuple(prefixes), progress=progress)
+
+    def _load_attention_projections(
+        self,
+        prefix: str,
+        index: int,
+        *,
+        q_rows: tuple[int, int],
+        local_q: int,
+        kv_rows: tuple[int, int],
+        local_kv: int,
+        hidden: int,
+        shared_kv: bool,
+    ) -> dict:
+        c = self.config
+        q_name = f"{prefix}.self_attn.q_proj"
+        k_name = f"{prefix}.self_attn.k_proj"
+        v_name = f"{prefix}.self_attn.v_proj"
+        has_v = not shared_kv and c.layer_has_v_proj(index)
+        if self.fuse_bf16_qkv and not shared_kv:
+            names = (q_name, k_name, v_name) if has_v else (q_name, k_name)
+            row_ranges = (q_rows, kv_rows, kv_rows) if has_v else (q_rows, kv_rows)
+            if all(self.linear_format(n) == "bfloat16" for n in names):
+                key_name = "qkv_proj" if has_v else "qk_proj"
+                expected_rows = local_q + (2 * local_kv if has_v else local_kv)
+                packed = self.load_linear_group(names, row_ranges=row_ranges)
+                if _linear_shape(packed) != (expected_rows, hidden):
+                    raise ValueError(
+                        f"{prefix}.self_attn.{key_name}: expected projection shape {(expected_rows, hidden)}, "
+                        f"got {_linear_shape(packed)}"
+                    )
+                return {key_name: packed}
+        result = {
+            "q_proj": self._checked_linear(q_name, (local_q, hidden), rows=q_rows),
+        }
+        if not shared_kv:
+            result["k_proj"] = self._checked_linear(k_name, (local_kv, hidden), rows=kv_rows)
+            if has_v:
+                result["v_proj"] = self._checked_linear(v_name, (local_kv, hidden), rows=kv_rows)
+        return result
 
     def _selected_names(self):
         prefix = self.config.text_prefix + "."
@@ -489,7 +547,16 @@ class Gemma4WeightLoader(DirectWeightLoader):
             "post_feedforward_layernorm": loaded[f"{prefix}.post_feedforward_layernorm.weight"],
             "layer_scalar": loaded[f"{prefix}.layer_scalar"],
             "q_norm": loaded[f"{prefix}.self_attn.q_norm.weight"],
-            "q_proj": self._checked_linear(f"{prefix}.self_attn.q_proj", (local_q, c.hidden), rows=q_rows),
+            **self._load_attention_projections(
+                prefix,
+                index,
+                q_rows=q_rows,
+                local_q=local_q,
+                kv_rows=kv_rows,
+                local_kv=local_kv,
+                hidden=c.hidden,
+                shared_kv=shared_kv,
+            ),
             "o_proj": self._checked_linear(f"{prefix}.self_attn.o_proj", (c.hidden, local_q), columns=q_rows),
             "gate_proj": self._checked_linear(f"{prefix}.mlp.gate_proj", (local_inter, c.hidden), rows=inter_range),
             "up_proj": self._checked_linear(f"{prefix}.mlp.up_proj", (local_inter, c.hidden), rows=inter_range),
@@ -500,11 +567,6 @@ class Gemma4WeightLoader(DirectWeightLoader):
             if k_norm.shape != (dim,):
                 raise ValueError(f"{prefix}.self_attn.k_norm.weight: shape differs from head_dim")
             layer["k_norm"] = k_norm
-            layer["k_proj"] = self._checked_linear(f"{prefix}.self_attn.k_proj", (local_kv, c.hidden), rows=kv_rows)
-            if c.layer_has_v_proj(index):
-                layer["v_proj"] = self._checked_linear(
-                    f"{prefix}.self_attn.v_proj", (local_kv, c.hidden), rows=kv_rows
-                )
         if c.ple_dim > 0:
             ple_norm = loaded[f"{prefix}.post_per_layer_input_norm.weight"]
             if ple_norm.shape != (c.hidden,):
