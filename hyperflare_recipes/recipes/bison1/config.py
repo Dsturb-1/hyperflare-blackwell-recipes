@@ -83,39 +83,25 @@ def parse_slot_decision_metadata(
 
 
 def normalize_bison1_text_config(raw: dict) -> dict:
-    """Normalize Bison-1 `per_layer_config` into Gemma 4 `ModelConfig` fields without mutating `raw`."""
+    """Normalize zero-padded `per_layer_config` keys and strip overrides before Gemma 4 parsing."""
     text = raw.get("text_config")
     if not isinstance(text, dict):
         raise ValueError("Bison-1 config.json must contain a text_config mapping")
 
     normalized_text = dict(text)
-    layers = normalized_text.get("layer_types")
     per_layer = normalized_text.get("per_layer_config")
+    if isinstance(per_layer, dict) and per_layer:
+        canonical_per_layer: dict = {}
+        for raw_key, entry in per_layer.items():
+            if isinstance(raw_key, str) and raw_key.isascii() and raw_key.isdigit():
+                canonical_key = str(int(raw_key))
+            else:
+                canonical_key = raw_key
+            if canonical_key in canonical_per_layer:
+                raise ValueError(f"Bison-1 per_layer_config contains duplicate layer index {canonical_key!r}")
+            canonical_per_layer[canonical_key] = entry
+        normalized_text["per_layer_config"] = canonical_per_layer
 
-    if normalized_text.get("global_head_dim") is None and isinstance(per_layer, dict) and isinstance(layers, list):
-        full_indices = [idx for idx, kind in enumerate(layers) if kind == "full_attention"]
-        if not full_indices:
-            raise ValueError("Bison-1 layer_types must include at least one full_attention layer")
-        head_dims = set()
-        kv_heads = set()
-        for idx in full_indices:
-            entry = per_layer.get(f"{idx:02d}") or per_layer.get(str(idx))
-            if not isinstance(entry, dict):
-                raise ValueError(f"Bison-1 per_layer_config missing full_attention layer {idx:02d}")
-            head_dims.add(entry.get("head_dim"))
-            if "num_key_value_heads" in entry:
-                kv_heads.add(entry["num_key_value_heads"])
-        if len(head_dims) != 1:
-            raise ValueError(f"Bison-1 full_attention layers must share one head_dim, got {sorted(head_dims)!r}")
-        normalized_text["global_head_dim"] = next(iter(head_dims))
-        if normalized_text.get("num_global_key_value_heads") is None and kv_heads:
-            if len(kv_heads) != 1:
-                raise ValueError(
-                    f"Bison-1 full_attention layers must share one num_key_value_heads, got {sorted(kv_heads)!r}"
-                )
-            normalized_text["num_global_key_value_heads"] = next(iter(kv_heads))
-
-    normalized_text.pop("per_layer_config", None)
     normalized = dict(raw)
     normalized.pop("baseten_modeling_overrides", None)
     normalized["text_config"] = normalized_text
@@ -148,8 +134,19 @@ class Bison1Config:
         model = Gemma4ModelConfig.from_dict(normalized)
         if model.enable_moe:
             raise ValueError("Bison-1 recipe targets dense Gemma 4 slot-decision checkpoints, not MoE")
+        if not model.attention_k_eq_v:
+            raise ValueError("Bison-1 requires attention_k_eq_v=True on full-attention layers")
         return cls(model=model, slot_decision=slot_decision, fp32_lm_head=fp32_lm_head)
 
     @property
     def full_attention_layers(self) -> tuple[int, ...]:
         return tuple(idx for idx in range(self.model.num_layers) if not self.model.is_sliding(idx))
+
+
+def require_fp32_lm_head(config: Bison1Config) -> None:
+    """Fail closed if FP32 lm_head scoring is disabled for Bison-1."""
+    if not config.fp32_lm_head:
+        raise ValueError(
+            "Bison-1 slot_lm readout requires fp32_lm_head=True to prevent BF16 "
+            "logit quantization jumps at decision-token magnitudes"
+        )

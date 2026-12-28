@@ -262,18 +262,30 @@ def test_bison1_tiled_headroom_fits_131k_on_sm120():
 
 def test_bison1_parameters_fail_closed_on_kv_dtype_and_unaligned_large_chunk():
     from dataclasses import replace
+    from ignition.cli import parse_args
+    from ignition.errors import UsageError
     from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes import recipes as official_recipes
     from hyperflare_recipes.recipes.bison1.recipe import RECIPE as BISON1
 
     assert BISON1.parameters.kv_cache_dtype.supported_dtypes == ("fp8",)
     assert BISON1.parameters.prompt_logprobs is None
     assert all(ckpt.expansion_bytes == 0 for ckpt in BISON1.checkpoints)
 
+    for alias in ("bison-1", "bison-1-nvfp4"):
+        with pytest.raises(UsageError, match="--kv-cache-dtype is not supported"):
+            parse_args(["export", alias, "--kv-cache-dtype", "fp8"], recipes=official_recipes())
+
     ctx = ParameterContext(recipe=BISON1)
     bad_chunk = replace(BISON1.parameters, prefill_chunk=10240)
-    with pytest.raises(ValueError, match="multiple of 4096"):
+    with pytest.raises(UsageError, match="multiple of 4096"):
         bad_chunk.validate(ctx)
     replace(BISON1.parameters, prefill_chunk=12288).validate(ctx)
+
+    bad_keqv = _bison1_raw_config()
+    bad_keqv["text_config"]["attention_k_eq_v"] = False
+    with pytest.raises(ValueError, match="attention_k_eq_v"):
+        Bison1Config.from_dict(bad_keqv, readout_raw=_readout_raw())
 
 
 def test_bison1_intermediate_prefill_capacities_opt_in_only():

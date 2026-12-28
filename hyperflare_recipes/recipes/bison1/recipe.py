@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.errors import UsageError
 from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -63,7 +64,7 @@ class Bison1Parameters(RecipeParameters):
             self.prefill_chunk > _PREFILL_TILE_TOKENS
             and self.prefill_chunk % _PREFILL_FALLBACK_TILE_TOKENS != 0
         ):
-            raise ValueError(
+            raise UsageError(
                 f"Bison-1 prefill_chunk above {_PREFILL_TILE_TOKENS} must be a multiple of "
                 f"{_PREFILL_FALLBACK_TILE_TOKENS} for tiled PrefixLM execution, got {self.prefill_chunk}"
             )
@@ -98,8 +99,7 @@ def prepare(
     core_storage=None,
     ranks=None,
 ):
-    from .config import Bison1Config
-    from .decoder import require_fp32_lm_head
+    from .config import Bison1Config, require_fp32_lm_head
     from .weights import validate_bison1_weight_plan
 
     # Fail closed on checkpoint metadata, FP32 lm_head, and NVFP4 MLP-only weight plan.
@@ -182,8 +182,10 @@ RECIPE = Recipe(
     prepare=prepare,
     usage=usage,
     inspect_replacement=inspect_replacement,
-    # `baselabs/bison-1` (`generation_config.json` at commit c76ff8c1) declares
-    # temperature=1.0, top_p=0.95, top_k=64; remaining sampling parameters use neutral defaults.
+    # The `baselabs/bison-1` model card (https://huggingface.co/baselabs/bison-1) documents
+    # a single-pass decision model post-trained from `google/gemma-4-31B-it` with no
+    # text-generation sampling recommendations; inherit the Gemma 4 model-card sampling
+    # recommendations (https://huggingface.co/google/gemma-4-31B-it, matching `gemma4/recipe.py`).
     sampling_defaults=SamplingDefaults(
         temperature=1.0,
         top_p=0.95,

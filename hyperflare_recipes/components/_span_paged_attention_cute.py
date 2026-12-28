@@ -440,7 +440,11 @@ class SpanPagedPrefillCuteDQ2Kernel:
         my_s_off = (m_warp * Int32(2) + d_half) * Int32(self.s_reduce_floats_per_warp * 4)
         other_s_off = (m_warp * Int32(2) + (Int32(1) - d_half)) * Int32(self.s_reduce_floats_per_warp * 4)
 
-        unmasked_limit = cutlass.select_(warp_hi_min + Int32(1) < cta_kv_end, warp_hi_min + Int32(1), cta_kv_end)
+        unmasked_limit = cutlass.select_(
+            warp_hi_min == Int32(0x7FFFFFFF),
+            Int32(0),
+            cutlass.select_(warp_hi_min < cta_kv_end, warp_hi_min + Int32(1), cta_kv_end),
+        )
         if unmasked_limit < Int32(0):
             unmasked_limit = Int32(0)
         unmasked_ntiles = unmasked_limit // Int32(STAGE)
@@ -832,6 +836,7 @@ def supports_span_paged_prefill_cute(
     prefill_span_right: torch.Tensor,
     *,
     max_req_tokens: int,
+    query_start_loc: torch.Tensor | None = None,
 ) -> bool:
     """Return True when SM120 CuTe DSL cold-prefill kernel is valid and preferred."""
     if int(max_req_tokens) < _CUTE_MIN_COLD_QUERY_TOKENS:
@@ -867,6 +872,27 @@ def supports_span_paged_prefill_cute(
         return False
     if query.device.type != "cuda" or not is_sm120(query.device):
         return False
+    for tensor in (
+        key_cache,
+        value_lo_cache,
+        value_hi_cache,
+        page_table,
+        lengths,
+        positions,
+        prefill_span_right,
+    ):
+        if tensor.device != query.device:
+            return False
+    if batch > 1:
+        if (
+            query_start_loc is None
+            or query_start_loc.ndim != 1
+            or query_start_loc.numel() < batch + 1
+            or query_start_loc.dtype != torch.int32
+            or query_start_loc.stride(-1) != 1
+            or query_start_loc.device != query.device
+        ):
+            return False
     if (
         query.dtype != torch.bfloat16
         or key_cache.dtype != torch.float8_e4m3fn

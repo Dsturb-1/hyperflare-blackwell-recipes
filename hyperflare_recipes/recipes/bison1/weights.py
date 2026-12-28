@@ -13,8 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .config import Bison1Config
-from .decoder import require_fp32_lm_head
+from .config import Bison1Config, require_fp32_lm_head
 
 _ALLOWED_NVFP4_MLP_SUFFIXES = (".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj")
 

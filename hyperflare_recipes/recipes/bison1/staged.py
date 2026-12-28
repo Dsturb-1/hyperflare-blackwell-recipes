@@ -37,6 +37,11 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
+from hyperflare_recipes.recipes.gemma4.attention import (
+    apply_rotary_pos_emb,
+    rms_norm,
+    unpack_compact_rope,
+)
 from hyperflare_recipes.recipes.gemma4.decoder import softcap_logits
 
 PREFILL_TILE_TOKENS = 8192
@@ -67,29 +72,11 @@ class _FinishMetadata(NamedTuple):
     query_start_loc: torch.Tensor
 
 
-def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    variance = x.float().pow(2).mean(-1, keepdim=True)
-    return (x.float() * torch.rsqrt(variance + eps) * weight.float()).to(x.dtype)
-
-
-def _apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    left, right = x.chunk(2, dim=-1)
-    rotated = torch.cat((-right, left), dim=-1)
-    return (x * cos[:, None, :]) + (rotated * sin[:, None, :])
-
-
-def _unpack_cos_sin(cos_sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    half = cos_sin.shape[-1] // 2
-    c = cos_sin[:, :half]
-    s = cos_sin[:, half:]
-    return torch.cat((c, c), dim=-1), torch.cat((s, s), dim=-1)
-
-
 def _apply_layer_norm(layer, method_name: str, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     fn = getattr(layer, method_name, None)
     if fn is not None:
         return fn(x)
-    return _rms_norm(x, weight, layer.eps)
+    return rms_norm(x, weight, layer.eps)
 
 
 def _apply_mlp(layer, residual: torch.Tensor, attn_out: torch.Tensor) -> torch.Tensor:
@@ -160,10 +147,10 @@ def run_sliding_tile(
             eps=eps,
         )
     else:
-        cos, sin = _unpack_cos_sin(tile_sliding_cs)
+        cos, sin = unpack_compact_rope(tile_sliding_cs, attn.dim)
         raw_q = attn.q_proj(normalized)
-        q = _rms_norm(raw_q.view(tile_size, attn.heads, attn.dim), attn.q_norm, eps)
-        query = _apply_rotary_pos_emb(q, cos, sin)
+        q = rms_norm(raw_q.view(tile_size, attn.heads, attn.dim), attn.q_norm, eps)
+        query = apply_rotary_pos_emb(q, cos, sin)
         key, value = attn._project_kv(normalized, cos, sin, tile_size)
 
     staged_key, staged_value = attn.staging(key, value, metadata=tile_meta)
@@ -398,7 +385,7 @@ class _Bison1TiledTailStage:
             from ignition.components.state import save_hidden
 
             flat_hidden = hidden_tiles.reshape(self.tokens, self.hidden)
-            sampled = _rms_norm(flat_hidden[sample_indices], self.norm_weight, self.eps)
+            sampled = rms_norm(flat_hidden[sample_indices], self.norm_weight, self.eps)
             logits = self.head(sampled)
             softcap_logits(logits, self.softcap)
             save_hidden(sampled, self.last_hidden, state_rows, lengths > 0)

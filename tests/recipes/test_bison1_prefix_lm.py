@@ -6,12 +6,65 @@
 import os
 import pytest
 import torch
+import torch.nn.functional as F
 
-from hyperflare_recipes.recipes.bison1.attention import (
-    block_bidirectional_sdpa,
-    build_block_bidirectional_mask,
-)
 from hyperflare_recipes.recipes.bison1.staged import PREFILL_TILE_TOKENS, resolve_prefill_tile_size
+
+
+def validate_prefill_spans(positions, span_right, total_kv_len: int) -> None:
+    """Reference validator for span boundary metadata used by PrefixLM parity tests."""
+    if span_right is None:
+        raise ValueError("Bison-1 full-attention prefill requires generic span_right boundary input")
+    if positions.ndim != 1 or span_right.ndim != 1 or positions.shape != span_right.shape:
+        raise ValueError(
+            f"positions {tuple(positions.shape)} and span_right {tuple(span_right.shape)} "
+            "must be matching 1-D tensors"
+        )
+    if int(total_kv_len) <= 0:
+        raise ValueError(f"total_kv_len must be positive, got {total_kv_len}")
+    if positions.numel() > 0:
+        if bool((span_right < 0).any()):
+            raise ValueError("span_right must be nonnegative for all tokens")
+        max_visible = positions.to(span_right.dtype) + span_right
+        if bool((max_visible >= total_kv_len).any()):
+            raise ValueError(
+                f"span_right extends past total_kv_len={total_kv_len} "
+                f"(max visible index={int(max_visible.max())})"
+            )
+
+
+def build_block_bidirectional_mask(positions, span_right, total_kv_len: int):
+    """Pure-PyTorch reference mask `[q_len, total_kv_len]` (`True` = attend)."""
+    validate_prefill_spans(positions, span_right, total_kv_len)
+    key_positions = torch.arange(total_kv_len, device=positions.device, dtype=positions.dtype)
+    max_visible = positions + span_right.to(positions.dtype)
+    return key_positions.unsqueeze(0) <= max_visible.unsqueeze(1)
+
+
+def block_bidirectional_sdpa(
+    query,
+    key,
+    value,
+    *,
+    positions,
+    span_right,
+    scale: float = 1.0,
+):
+    """Pure-PyTorch reference block-bidirectional GQA full-attention using SDPA."""
+    _, num_q_heads, _ = query.shape
+    kv_len, num_kv_heads, _ = key.shape
+    if num_q_heads % num_kv_heads != 0:
+        raise ValueError(f"num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})")
+    mask = build_block_bidirectional_mask(positions, span_right, kv_len)
+    q = query.transpose(0, 1).unsqueeze(0)
+    k = key.transpose(0, 1).unsqueeze(0)
+    v = value.transpose(0, 1).unsqueeze(0)
+    repeat = num_q_heads // num_kv_heads
+    if repeat > 1:
+        k = k.repeat_interleave(repeat, dim=1)
+        v = v.repeat_interleave(repeat, dim=1)
+    out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask.unsqueeze(0).unsqueeze(0), scale=float(scale))
+    return out.squeeze(0).transpose(0, 1).contiguous()
 
 
 def _reference_prefix_lm_mask(prefix_len: int, total_len: int) -> torch.Tensor:
@@ -74,7 +127,7 @@ def test_cold_vs_warm_prefix_cache_attention_invariance():
 
 def test_missing_or_invalid_span_right_fails_closed():
     positions = torch.arange(8, dtype=torch.int64)
-    with pytest.raises(ValueError, match="refusing silent causal degradation"):
+    with pytest.raises(ValueError, match="requires generic span_right boundary input"):
         build_block_bidirectional_mask(positions, None, 8)
     with pytest.raises(ValueError, match="nonnegative"):
         build_block_bidirectional_mask(positions, torch.tensor([0, -1, 0, 0, 0, 0, 0, 0]), 8)
@@ -580,6 +633,19 @@ def test_cuda_sm120_cute_bison1_geometry_matches_sdpa_and_cudagraph():
     )
     assert supports_span_paged_prefill_cute(
         q, k_cache, v_lo_cache, v_hi_cache, page_table, lengths, positions, span_right,
+        max_req_tokens=padded,
+    )
+    # Packed calls require int32 contiguous query_start_loc on the same CUDA device; mismatched
+    # operand devices must fail closed back to Triton rather than misinterpreting memory.
+    pt2 = torch.stack((page_table, page_table), dim=0)
+    lens2 = torch.tensor([total_len, total_len], dtype=torch.int32, device=device)
+    assert not supports_span_paged_prefill_cute(
+        q, k_cache, v_lo_cache, v_hi_cache, pt2, lens2, positions, span_right,
+        max_req_tokens=padded,
+        query_start_loc=torch.tensor([0, 1024, padded], dtype=torch.int64, device=device),
+    )
+    assert not supports_span_paged_prefill_cute(
+        q, k_cache, v_lo_cache, v_hi_cache, page_table.cpu(), lengths, positions, span_right,
         max_req_tokens=padded,
     )
 

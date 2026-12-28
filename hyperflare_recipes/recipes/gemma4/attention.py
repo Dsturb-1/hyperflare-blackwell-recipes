@@ -50,6 +50,18 @@ def apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) 
     return (x * cos[:, None, :]) + (rotated * sin[:, None, :])
 
 
+def unpack_compact_rope(cos_sin: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack compact `[tokens, 2 * rotary_half]` RoPE tables to full `(cos, sin)`."""
+    half = cos_sin.shape[-1] // 2
+    c_part, s_part = cos_sin[:, :half], cos_sin[:, half:]
+    if half * 2 < head_dim:
+        pad_c = torch.ones((cos_sin.shape[0], head_dim // 2 - half), dtype=cos_sin.dtype, device=cos_sin.device)
+        pad_s = torch.zeros((cos_sin.shape[0], head_dim // 2 - half), dtype=cos_sin.dtype, device=cos_sin.device)
+        c_part = torch.cat((c_part, pad_c), dim=-1)
+        s_part = torch.cat((s_part, pad_s), dim=-1)
+    return torch.cat((c_part, c_part), dim=-1), torch.cat((s_part, s_part), dim=-1)
+
+
 class CacheBindings(NamedTuple):
     slots: torch.Tensor
     lengths: torch.Tensor
@@ -497,15 +509,7 @@ class PreparedAttention:
             )
         else:
             if sin is None:
-                half = cos.shape[-1] // 2
-                c_part, s_part = cos[:, :half], cos[:, half:]
-                if half * 2 < self.dim:
-                    pad_c = torch.ones((cos.shape[0], self.dim // 2 - half), dtype=cos.dtype, device=cos.device)
-                    pad_s = torch.zeros((cos.shape[0], self.dim // 2 - half), dtype=cos.dtype, device=cos.device)
-                    c_part = torch.cat((c_part, pad_c), dim=-1)
-                    s_part = torch.cat((s_part, pad_s), dim=-1)
-                cos = torch.cat((c_part, c_part), dim=-1)
-                sin = torch.cat((s_part, s_part), dim=-1)
+                cos, sin = unpack_compact_rope(cos, self.dim)
             if self.q_proj is not None:
                 raw = self.q_proj(source)
             elif qkv_proj is not None:

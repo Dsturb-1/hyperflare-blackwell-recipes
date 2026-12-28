@@ -341,7 +341,7 @@ def paged_span_prefill(
         max_req_tokens = tokens if max_query_tokens is None else int(max_query_tokens)
         if max_req_tokens <= 0:
             raise ValueError(f"max_query_tokens must be positive, got {max_req_tokens}")
-        output = torch.empty_like(query)
+        output = torch.zeros_like(query) if max_req_tokens < tokens else torch.empty_like(query)
 
     if backend != "triton" and query.device.type == "cuda":
         cute_backend = _CUTE_BACKEND
@@ -355,6 +355,7 @@ def paged_span_prefill(
             positions,
             prefill_span_right,
             max_req_tokens=max_req_tokens,
+            query_start_loc=query_start_loc,
         ):
             return cute_backend.launch_span_paged_prefill_cute(
                 query,

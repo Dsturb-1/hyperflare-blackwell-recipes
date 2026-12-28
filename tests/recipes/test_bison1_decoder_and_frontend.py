@@ -9,12 +9,24 @@ import jinja2
 import pytest
 import torch
 
-from hyperflare_recipes.recipes.bison1.config import Bison1Config
-from hyperflare_recipes.recipes.bison1.decoder import fp32_lm_head_logits, require_fp32_lm_head
+from hyperflare_recipes.recipes.bison1.config import Bison1Config, require_fp32_lm_head
 from hyperflare_recipes.recipes.bison1.frontend import (
     DECISION_TEMPLATE,
     build_decision_settings,
 )
+
+
+def _fp32_lm_head_logits(hidden, weight, *, softcap: float | None = 30.0):
+    """Reference FP32 lm_head projection with optional Gemma 4 softcapping."""
+    import torch.nn.functional as F
+
+    weight_fp32 = weight if weight.dtype == torch.float32 else weight.to(torch.float32)
+    logits = F.linear(hidden.to(torch.float32), weight_fp32)
+    if softcap is not None:
+        if softcap <= 0:
+            raise ValueError(f"final_logit_softcapping must be positive, got {softcap}")
+        logits = torch.tanh(logits / float(softcap)) * float(softcap)
+    return logits
 
 _spec = importlib.util.spec_from_file_location("_test_bison1", Path(__file__).with_name("test_bison1.py"))
 _mod = importlib.util.module_from_spec(_spec)
@@ -27,7 +39,7 @@ def test_fp32_lm_head_avoids_bf16_quantization_error_at_high_magnitude():
     hidden = torch.randn(4, 64, dtype=torch.bfloat16) * 4.0
     weight = torch.randn(128, 64, dtype=torch.bfloat16) * 1.5
 
-    fp32_out = fp32_lm_head_logits(hidden, weight, softcap=30.0)
+    fp32_out = _fp32_lm_head_logits(hidden, weight, softcap=30.0)
     assert fp32_out.dtype == torch.float32
 
     ref = torch.tanh(torch.matmul(hidden.float(), weight.float().t()) / 30.0) * 30.0

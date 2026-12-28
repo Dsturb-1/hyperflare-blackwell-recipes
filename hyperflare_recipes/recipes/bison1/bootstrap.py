@@ -34,6 +34,7 @@ from hyperflare_recipes.recipes.gemma4.attention import (
     prepare_projection,
     rms_norm,
     rms_norm_no_scale,
+    unpack_compact_rope,
 )
 from hyperflare_recipes.recipes.gemma4.bootstrap import (
     PreparationConfig as Gemma4PreparationConfig,
@@ -42,9 +43,8 @@ from hyperflare_recipes.recipes.gemma4.bootstrap import (
 from hyperflare_recipes.recipes.gemma4.decoder import PreparedDecoder, SoftcappedResume
 from hyperflare_recipes.recipes.gemma4.frontend import chat_template_asset
 
-from .config import Bison1Config
+from .config import Bison1Config, require_fp32_lm_head
 from .contract import prepare as prepare_contract
-from .decoder import require_fp32_lm_head
 from .frontend import DECISION_TEMPLATE, build_decision_settings, resolve_slot_token_ids
 from .recipe import (
     BISON1_EXTRA_PREFILL_CAPACITIES,
@@ -257,6 +257,8 @@ class Bison1FullPrefillAttention:
             self.writer_k(key, hi, slots)
             return
         v_raw = k_raw if self.v_proj is None else self.v_proj(source)
+        if sin is None:
+            cos, sin = unpack_compact_rope(cos, self.dim)
         k = rms_norm(k_raw.view(tokens, self.kv_heads, self.dim), self.k_norm, self.eps)
         key = apply_rotary_pos_emb(k, cos, sin)
         value = rms_norm_no_scale(v_raw.view(tokens, self.kv_heads, self.dim), self.eps)
@@ -320,6 +322,8 @@ class Bison1FullPrefillAttention:
                 eps=self.eps,
             )
         else:
+            if sin is None:
+                cos, sin = unpack_compact_rope(cos, self.dim)
             q = rms_norm(raw_q.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
             query = apply_rotary_pos_emb(q, cos, sin)
         return self._attend_query(
