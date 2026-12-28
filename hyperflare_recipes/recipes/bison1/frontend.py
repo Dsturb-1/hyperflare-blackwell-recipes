@@ -11,8 +11,6 @@ import string
 
 from .config import Bison1Config
 
-DECISION_TEMPLATE_ASSET = "decision_template.jinja"
-
 _LABELS = tuple(string.ascii_uppercase)
 # Two-letter uppercase pairs that tokenize into multiple tokens under Gemma 4 / Bison-1's tokenizer
 # and are excluded from the 256 single-token slot label table.
@@ -83,19 +81,21 @@ def build_decision_settings(
     *,
     slot_token_ids: Sequence[int],
     prefix_boundary_token_id: int | None = None,
-    template_asset: str = DECISION_TEMPLATE_ASSET,
+    has_template: bool = True,
 ) -> dict:
     """Build generic `FrontendSettings.decision` metadata from validated Bison-1 config."""
+    if type(has_template) is not bool:
+        raise TypeError("decision has_template must be a bool")
     max_slots = config.slot_decision.n_slots
-    if not template_asset:
-        raise ValueError("decision template_asset must be nonempty")
     ids = [int(tok) for tok in slot_token_ids]
     if not ids or len(ids) > max_slots:
         raise ValueError(f"slot_token_ids count must be in [1, {max_slots}], got {len(ids)}")
+    if len(set(ids)) != len(ids):
+        raise ValueError("slot_token_ids contains duplicate token IDs")
     if any(tok < 0 or tok >= config.model.vocabulary for tok in ids):
         raise ValueError("slot_token_ids contains out-of-vocabulary token ID")
     result: dict = {
-        "template_asset": template_asset,
+        "has_template": has_template,
         "max_slots": max_slots,
         "slot_token_ids": ids,
     }

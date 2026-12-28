@@ -275,6 +275,14 @@ def paged_span_prefill(
     packed multi-request (`page_table` 2D `[batch, max_pages]` with `query_start_loc`
     `[batch + 1]`) prefill graphs.
     """
+    if query.ndim != 3:
+        raise ValueError(f"paged_span_prefill requires 3D query [tokens, heads, dim], got {query.ndim}D")
+    if key_cache.ndim != 4 or value_lo_cache.ndim != 4 or value_hi_cache.ndim != 4:
+        raise ValueError("paged_span_prefill requires 4D key_cache, value_lo_cache, and value_hi_cache")
+    if value_lo_cache.shape[:3] != key_cache.shape[:3] or value_hi_cache.shape[:3] != key_cache.shape[:3]:
+        raise ValueError(
+            "paged_span_prefill requires value_lo_cache and value_hi_cache leading shapes to match key_cache"
+        )
     tokens, num_heads, dim = query.shape
     page_tokens = key_cache.shape[1]
     kv_heads = key_cache.shape[2]
@@ -284,10 +292,16 @@ def paged_span_prefill(
         raise ValueError(f"paged_span_prefill backend must be 'auto', 'cute', or 'triton', got {backend!r}")
     if dim % 2 != 0:
         raise ValueError(f"paged_span_prefill requires even head_dim, got {dim}")
+    if value_lo_cache.shape[3] != dim // 2 or value_hi_cache.shape[3] != dim // 2:
+        raise ValueError(f"split value cache head dims must equal dim // 2 ({dim // 2})")
     if num_heads % kv_heads != 0:
         raise ValueError(f"num_heads ({num_heads}) must be divisible by kv_heads ({kv_heads})")
     if page_tokens % block_n != 0:
         raise ValueError(f"page_tokens ({page_tokens}) must be a multiple of BLOCK_N ({block_n})")
+    if positions.ndim != 1 or positions.numel() < tokens:
+        raise ValueError(f"paged_span_prefill requires 1D positions with >= {tokens} elements")
+    if prefill_span_right.ndim != 1 or prefill_span_right.numel() < tokens:
+        raise ValueError(f"paged_span_prefill requires 1D prefill_span_right with >= {tokens} elements")
 
     if page_table.ndim == 1:
         batch = 1
@@ -321,6 +335,8 @@ def paged_span_prefill(
             raise ValueError(f"max_query_tokens must be positive, got {max_req_tokens}")
         output = torch.zeros_like(query)
     else:
+        if lengths.ndim != 1 or lengths.numel() < 1:
+            raise ValueError("single-request paged_span_prefill requires 1D lengths with >= 1 element")
         qsl = lengths
         max_req_tokens = tokens if max_query_tokens is None else int(max_query_tokens)
         if max_req_tokens <= 0:

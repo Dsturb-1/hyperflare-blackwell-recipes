@@ -37,7 +37,7 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from .decoder import fp32_lm_head_logits
+from hyperflare_recipes.recipes.gemma4.decoder import softcap_logits
 
 PREFILL_TILE_TOKENS = 8192
 _FALLBACK_TILE_TOKENS = 4096
@@ -267,12 +267,13 @@ class _Bison1TiledBeginStage:
         tile_offsets = torch.arange(
             0, self.tokens, self.tile_size, dtype=torch.int64, device=m.positions.device
         ).view(self.num_tiles, 1)
+        span_source = m.prefill_span_right if m.prefill_span_right is not None else self.full_span_right
         return (
             hidden,
             m.positions.view(self.num_tiles, self.tile_size),
             sliding_cs,
             full_cs,
-            self.full_span_right.clone().view(self.num_tiles, self.tile_size),
+            span_source.clone().view(self.num_tiles, self.tile_size),
             cache_meta.slots.view(self.num_tiles, self.tile_size),
             tile_offsets,
             m.starts,
@@ -377,7 +378,7 @@ class _Bison1TiledTailStage:
         self.eps = decoder.eps
         self.softcap = decoder.softcap
         self.norm_weight = decoder.weights.norm if gen.sample else None
-        self.head_weight_fp32 = decoder._head_weight_fp32 if gen.sample else None
+        self.head = decoder.head if gen.sample else None
         self.last_hidden = rebase_view(decoder.pool.last_hidden) if gen.sample else None
 
     def __call__(
@@ -398,7 +399,8 @@ class _Bison1TiledTailStage:
 
             flat_hidden = hidden_tiles.reshape(self.tokens, self.hidden)
             sampled = _rms_norm(flat_hidden[sample_indices], self.norm_weight, self.eps)
-            logits = fp32_lm_head_logits(sampled, self.head_weight_fp32, softcap=self.softcap)
+            logits = self.head(sampled)
+            softcap_logits(logits, self.softcap)
             save_hidden(sampled, self.last_hidden, state_rows, lengths > 0)
             self.batch.finish(finish_meta)
             self.completion.run(logits)

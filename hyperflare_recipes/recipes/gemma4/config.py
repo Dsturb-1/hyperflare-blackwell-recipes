@@ -17,6 +17,25 @@ ARCHITECTURES = (
     "Gemma4ForConditionalGeneration",
     "Gemma4UnifiedForConditionalGeneration",
 )
+
+
+def merge_prefill_capacities(
+    base: tuple[int, ...],
+    prefill_chunk_size: int,
+    extra_prefill_capacities: tuple[int, ...] = (),
+) -> tuple[int, ...]:
+    """Merge opt-in 64-aligned extra prefill capacities into a base capacity ladder."""
+    if not extra_prefill_capacities:
+        return base
+    extra: list[int] = []
+    for cap in extra_prefill_capacities:
+        if type(cap) is not int or cap <= 0 or cap % 64 != 0:
+            raise ValueError(
+                f"extra_prefill_capacities entries must be positive multiples of 64, got {cap!r}"
+            )
+        if cap <= prefill_chunk_size and cap not in base and cap not in extra:
+            extra.append(cap)
+    return tuple(sorted((*base, *extra)))
 DRAFT_ARCHITECTURES = (
     "Gemma4AssistantForCausalLM",
     "Gemma4UnifiedAssistantForCausalLM",

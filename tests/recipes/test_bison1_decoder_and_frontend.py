@@ -13,7 +13,6 @@ from hyperflare_recipes.recipes.bison1.config import Bison1Config
 from hyperflare_recipes.recipes.bison1.decoder import fp32_lm_head_logits, require_fp32_lm_head
 from hyperflare_recipes.recipes.bison1.frontend import (
     DECISION_TEMPLATE,
-    DECISION_TEMPLATE_ASSET,
     build_decision_settings,
 )
 
@@ -52,11 +51,13 @@ def test_decision_settings_export_and_template_rendering():
     cfg = Bison1Config.from_dict(_bison1_raw_config(), readout_raw=_readout_raw())
     meta = build_decision_settings(cfg, slot_token_ids=[65, 66, 67], prefix_boundary_token_id=106)
     assert meta == {
-        "template_asset": DECISION_TEMPLATE_ASSET,
+        "has_template": True,
         "max_slots": 256,
         "slot_token_ids": [65, 66, 67],
         "prefix_boundary_token_id": 106,
     }
+    with pytest.raises(ValueError, match="duplicate"):
+        build_decision_settings(cfg, slot_token_ids=[65, 65])
     meta_mark = build_decision_settings(cfg, slot_token_ids=[65, 66])
     assert "prefix_boundary_token_id" not in meta_mark
     assert "{% mark %}" in DECISION_TEMPLATE

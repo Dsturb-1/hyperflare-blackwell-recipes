@@ -41,15 +41,14 @@ def _ref_cos_sin(positions: torch.Tensor, inv_freq: torch.Tensor) -> tuple[torch
 
 
 def test_bison1_staged_hoists_rope_out_of_tile_loops():
-    """Verify staged.py has no per-layer _rotary_cos_sin recomputation inside tile runners."""
-    from pathlib import Path
+    """Verify staged tile runners accept hoisted compact RoPE tables without per-layer recompute."""
+    import inspect
     import hyperflare_recipes.recipes.bison1.staged as staged
 
-    src = Path(staged.__file__).read_text()
-    assert "def _rotary_cos_sin(" not in src
-    assert "sliding_cs_tiles" in src
-    assert "full_cs_tiles" in src
-    assert "qkv_gemma4_norm_rope" in src
+    assert not hasattr(staged, "_rotary_cos_sin")
+    assert "tile_sliding_cs" in inspect.signature(staged.run_sliding_tile).parameters
+    assert "tile_full_cs" in inspect.signature(staged.run_full_kv_tile).parameters
+    assert "tile_full_cs" in inspect.signature(staged.run_full_attn_mlp_tile).parameters
 
 
 def test_gemma4_rotary_active_pairs_sliding_and_proportional():

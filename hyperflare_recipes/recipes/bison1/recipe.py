@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
-from ignition.parameters import PromptLogprobsParameters, RecipeParameters
+from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
@@ -23,9 +23,8 @@ BISON1_NVFP4_REPOSITORY = "Dsturb/bison-1-NVFP4"
 BISON1_NVFP4_REVISION = "f88b389dbde9012dddd4826c0e9e8b23856f8103"
 BISON1_ARCHITECTURE = "Gemma4ForConditionalGeneration"
 _GRAPH_BYTES = 4 << 30
-# Persistent FP32 lm_head weight copy materialized once on SM120 (262144 * 5376 * 4 bytes).
-_FP32_HEAD_EXPANSION_BYTES = 262_144 * 5_376 * 4
 _PREFILL_TILE_TOKENS = 8192
+_PREFILL_FALLBACK_TILE_TOKENS = 4096
 _HIDDEN_BYTES_PER_TOKEN = 5376 * 2
 # Short prompts can use 128 and 192 without a separate terminal graph. Every capacity
 # above 256 also gets a terminal graph, keeping the protected tail at 256 tokens.
@@ -42,25 +41,6 @@ BISON1_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
     (16, 128, 2048),
 )
 
-
-def merge_prefill_capacities(
-    base: tuple[int, ...],
-    prefill_chunk_size: int,
-    extra_prefill_capacities: tuple[int, ...] = (),
-) -> tuple[int, ...]:
-    """Merge opt-in 64-aligned extra prefill capacities into a base capacity ladder."""
-    if not extra_prefill_capacities:
-        return base
-    extra: list[int] = []
-    for cap in extra_prefill_capacities:
-        if type(cap) is not int or cap <= 0 or cap % 64 != 0:
-            raise ValueError(
-                f"extra_prefill_capacities entries must be positive multiples of 64, got {cap!r}"
-            )
-        if cap <= prefill_chunk_size and cap not in base and cap not in extra:
-            extra.append(cap)
-    return tuple(sorted((*base, *extra)))
-
 # Per-rank state row and paged KV page costs matching Gemma 4 31B text-only layout
 # (`continuation_layout(cfg.model, shard).row_bytes`, `page_bytes(cfg.model, shard)`).
 # Single-GPU (TP1) only; prepare() rejects world_size != 1.
@@ -75,7 +55,18 @@ class Bison1Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
-    kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters()
+    kv_cache_dtype: KvCacheDtypeParameters = KvCacheDtypeParameters(supported_dtypes=("fp8",))
+
+    def validate(self, context) -> None:
+        super().validate(context)
+        if (
+            self.prefill_chunk > _PREFILL_TILE_TOKENS
+            and self.prefill_chunk % _PREFILL_FALLBACK_TILE_TOKENS != 0
+        ):
+            raise ValueError(
+                f"Bison-1 prefill_chunk above {_PREFILL_TILE_TOKENS} must be a multiple of "
+                f"{_PREFILL_FALLBACK_TILE_TOKENS} for tiled PrefixLM execution, got {self.prefill_chunk}"
+            )
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
@@ -191,9 +182,8 @@ RECIPE = Recipe(
     prepare=prepare,
     usage=usage,
     inspect_replacement=inspect_replacement,
-    # Bison-1 is a non-generative decision model (https://huggingface.co/baselabs/bison-1)
-    # post-trained from google/gemma-4-31B-it; decision endpoints read exact logprobs
-    # without text sampling. Metadata defaults match the base Gemma-4-31B-it model card.
+    # `baselabs/bison-1` (`generation_config.json` at commit c76ff8c1) declares
+    # temperature=1.0, top_p=0.95, top_k=64; remaining sampling parameters use neutral defaults.
     sampling_defaults=SamplingDefaults(
         temperature=1.0,
         top_p=0.95,
@@ -211,7 +201,7 @@ RECIPE = Recipe(
             architecture=BISON1_ARCHITECTURE,
             stored_bytes=65_364_750_040,
             device_bytes=62_333_727_872,
-            expansion_bytes=_FP32_HEAD_EXPANSION_BYTES,
+            expansion_bytes=0,
             ranks=_BISON1_RANKS,
             plain_ranks=_BISON1_RANKS,
         ),
@@ -222,7 +212,7 @@ RECIPE = Recipe(
             architecture=BISON1_ARCHITECTURE,
             stored_bytes=32_633_255_032,
             device_bytes=31_481_767_960,
-            expansion_bytes=_FP32_HEAD_EXPANSION_BYTES,
+            expansion_bytes=0,
             ranks=_BISON1_RANKS,
             plain_ranks=_BISON1_RANKS,
         ),
@@ -235,7 +225,6 @@ RECIPE = Recipe(
         max_concurrency_limit=64,
         prefill_chunk=131072,
         packed_prefill=PackedPrefillParameters(enabled=True),
-        prompt_logprobs=PromptLogprobsParameters(),
     ),
     ranks=_BISON1_RANKS,
     plain_ranks=_BISON1_RANKS,

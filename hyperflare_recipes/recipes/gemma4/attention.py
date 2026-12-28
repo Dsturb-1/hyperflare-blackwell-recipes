@@ -506,15 +506,24 @@ class PreparedAttention:
                     s_part = torch.cat((s_part, pad_s), dim=-1)
                 cos = torch.cat((c_part, c_part), dim=-1)
                 sin = torch.cat((s_part, s_part), dim=-1)
-            raw = (
-                self.q_proj(source)
-                if self.q_proj is not None
-                else (
-                    qkv_proj(source)[:, : self.heads * self.dim]
-                    if qkv_proj is not None
-                    else qk_proj(source)[:, : self.heads * self.dim]
-                )
-            )
+            if self.q_proj is not None:
+                raw = self.q_proj(source)
+            elif qkv_proj is not None:
+                q_dim = self.heads * self.dim
+                kv_dim = self.kv_heads * self.dim
+                qkv = qkv_proj(source)
+                raw = qkv[:, :q_dim]
+                k_raw = qkv[:, q_dim : q_dim + kv_dim].view(tokens, self.kv_heads, self.dim)
+                v_raw = qkv[:, q_dim + kv_dim :].view(tokens, self.kv_heads, self.dim)
+                key = apply_rotary_pos_emb(rms_norm(k_raw, self.k_norm, self.eps), cos, sin)
+                value = rms_norm_no_scale(v_raw, self.eps)
+            else:
+                q_dim = self.heads * self.dim
+                qk = qk_proj(source)
+                raw = qk[:, :q_dim]
+                k_raw = qk[:, q_dim:].view(tokens, self.kv_heads, self.dim)
+                key = apply_rotary_pos_emb(rms_norm(k_raw, self.k_norm, self.eps), cos, sin)
+                value = rms_norm_no_scale(k_raw, self.eps)
             q = rms_norm(raw.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
             query = apply_rotary_pos_emb(q, cos, sin)
         if self.is_sliding:

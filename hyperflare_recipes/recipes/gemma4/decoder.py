@@ -46,17 +46,18 @@ class Scratch:
         shard: TensorParallelShard = TensorParallelShard(0, 1),
         device=None,
         examples,
+        logits_dtype: torch.dtype = torch.bfloat16,
     ):
-        def zeros(role, shape):
-            return declaration_tensor(examples, "target." + role, shape, torch.bfloat16, device)
+        def zeros(role, shape, dtype=torch.bfloat16):
+            return declaration_tensor(examples, "target." + role, shape, dtype, device)
 
         local_vocab = config.vocabulary_partition(shard)[2]
         return cls(
             activations=zeros("activations", (tokens, config.hidden)),
             normalized=zeros("normalized", (tokens, config.hidden)),
             hidden=zeros("hidden", (rows, config.hidden)),
-            local_logits=zeros("local_logits", (rows, local_vocab)),
-            logits=zeros("logits", (rows, config.vocabulary)),
+            local_logits=zeros("local_logits", (rows, local_vocab), logits_dtype),
+            logits=zeros("logits", (rows, config.vocabulary), logits_dtype),
         )
 
     def rows(self, tokens, rows):

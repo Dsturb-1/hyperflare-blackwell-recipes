@@ -91,7 +91,7 @@ from .audio_state import (
     PreparedAudioEncode,
 )
 from .frontend import chat_template_asset
-from .config import AUDIO_MAX_TOKENS, PAGE_TOKENS
+from .config import AUDIO_MAX_TOKENS, PAGE_TOKENS, merge_prefill_capacities
 from .contract import VISION_FRONTEND, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
 from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
@@ -111,18 +111,11 @@ def _resolve_prefill_capacities(
     prefill_chunk_size: int,
     extra_prefill_capacities: tuple[int, ...] = (),
 ) -> tuple[int, ...]:
-    base = prefill_capacities(prefill_chunk_size)
-    if not extra_prefill_capacities:
-        return base
-    extra: list[int] = []
-    for cap in extra_prefill_capacities:
-        if type(cap) is not int or cap <= 0 or cap % 64 != 0:
-            raise ValueError(
-                f"extra_prefill_capacities entries must be positive multiples of 64, got {cap!r}"
-            )
-        if cap <= prefill_chunk_size and cap not in base and cap not in extra:
-            extra.append(cap)
-    return tuple(sorted((*base, *extra)))
+    return merge_prefill_capacities(
+        prefill_capacities(prefill_chunk_size),
+        prefill_chunk_size,
+        extra_prefill_capacities,
+    )
 
 
 @dataclass(frozen=True)
@@ -391,6 +384,9 @@ def prepare_rank(
     decoder_cls=PreparedDecoder,
     resume_cls=SoftcappedResume,
     generation_cls=PreparedGeneration,
+    batch_cls=PreparedBatch,
+    logits_dtype: torch.dtype = torch.bfloat16,
+    chat_template_fn=None,
     extra_buffers_fn=None,
     extra_prefill_fields=(),
     decoder_extra_kwargs_fn=None,
@@ -779,7 +775,7 @@ def prepare_rank(
                     for graph_kind, sample in prefill_variants(kind, capacity, terminal_capacities):
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         m = Metadata.allocate(capacity, rows, blocks, device)
-                        scratch = Scratch.allocate(capacity, rows, weights.config, shard=shard, device=device, examples=examples)
+                        scratch = Scratch.allocate(capacity, rows, weights.config, shard=shard, device=device, examples=examples, logits_dtype=logits_dtype)
                         decoder_extra = (
                             {}
                             if decoder_extra_kwargs_fn is None
@@ -812,7 +808,7 @@ def prepare_rank(
                                 validate_prefill = vision_state.validate_prefill
                             elif audio_state is not None:
                                 validate_prefill = audio_state.validate_prefill
-                        batch = PreparedBatch(
+                        batch = batch_cls(
                             inputs,
                             requests,
                             m,
@@ -869,6 +865,7 @@ def prepare_rank(
                     shard=shard,
                     device=device,
                     examples=examples,
+                    logits_dtype=logits_dtype,
                 )
                 decoder_extra = (
                     {}
@@ -892,7 +889,7 @@ def prepare_rank(
                     sample=True,
                     **decoder_extra,
                 )
-                batch = PreparedBatch(inputs, requests, m, mode="prefill", shard=weights.shard, pool=pool)
+                batch = batch_cls(inputs, requests, m, mode="prefill", shard=weights.shard, pool=pool)
                 forward = generation_cls(
                     decoder,
                     batch,
@@ -1038,6 +1035,7 @@ def prepare_rank(
                     session=session,
                     name=name,
                     activation_mode="auto",
+                    logits_dtype=logits_dtype,
                     softcap=weights.config.final_logit_softcapping,
                     workspace=arena,
                 )
@@ -1113,7 +1111,11 @@ def prepare_rank(
         torch.distributed.barrier(group=group)
     assets = {
         "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
-        "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
+        "chat_template": (
+            chat_template_fn(snapshot, weights.config)
+            if chat_template_fn is not None
+            else chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache)
+        ),
     }
     raw_eos = []
     gen_path = snapshot / "generation_config.json"

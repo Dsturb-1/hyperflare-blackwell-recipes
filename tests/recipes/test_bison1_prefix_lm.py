@@ -695,3 +695,125 @@ def test_cuda_sm120_cute_packed_multi_request_cold_matches_reference():
     for b, (q0, slen, ref_b) in refs.items():
         err = float((out[q0 : q0 + slen].float() - ref_b).abs().max())
         assert err <= 2e-2, f"CuTe packed lane {b} diverged: max_err={err}"
+
+    # Direct packed zero-store check: active q_len > 0 with lengths[b] == 0, all -1 page table,
+    # and NaN-pre-filled output buffer must store deterministic zeros without NaN leakage.
+    from hyperflare_recipes.components._span_paged_attention_cute import _execute_span_paged_prefill_cute
+
+    zero_out = torch.full_like(q_packed, float("nan"))
+    zero_lengths = torch.tensor([0, 0, 0, 0], dtype=torch.int32, device=device)
+    zero_pt = torch.full((batch, 6), -1, dtype=torch.int32, device=device)
+    zero_qsl = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32, device=device)
+    _execute_span_paged_prefill_cute(
+        q_packed,
+        k_cache,
+        v_lo_cache,
+        v_hi_cache,
+        zero_pt,
+        zero_lengths,
+        positions,
+        span_right,
+        zero_qsl,
+        zero_out,
+        1.0,
+        max_req_tokens,
+        False,
+        -1,
+    )
+    assert bool((zero_out[:256] == 0).all())
+
+
+def test_bison1_span_batch_compacts_prefill_span_right_when_leading_lane_invalid(monkeypatch):
+    """Packed B>1 prefill must compact prefill_span_right alongside token_ids and positions."""
+    from types import SimpleNamespace
+    import hyperflare_recipes.components.paged_batch as paged_batch
+    from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+    from hyperflare_recipes.recipes.bison1.bootstrap import Bison1SpanBatch
+
+    rows = 4
+    tokens = 16
+    lane0_len = 5
+    lane1_len = 6
+    raw_tokens = torch.arange(100, 100 + tokens, dtype=torch.int64)
+    raw_span_right = torch.zeros(tokens, dtype=torch.int32)
+    raw_span_right[:lane0_len] = torch.arange(lane0_len - 1, -1, -1, dtype=torch.int32)
+    raw_span_right[lane0_len : lane0_len + lane1_len] = torch.arange(
+        lane1_len - 1, -1, -1, dtype=torch.int32
+    )
+
+    class _FakeTokenState:
+        def __init__(self, state, *args, **kwargs):
+            self.state = state
+
+        def prepare(self):
+            return self
+
+        def functional(self, *, dynamic_inputs: bool = False):
+            return self
+
+        def gather(self, *args, **kwargs):
+            active = (self.state.status == RUNNING).to(torch.int32)
+            return self.state.pending_token.clone(), self.state.consumed_tokens.clone(), None, active
+
+    monkeypatch.setattr(paged_batch, "PreparedTokenState", _FakeTokenState)
+
+    requests = DeviceRequestState.allocate("cpu", vocab_size=256, capacity=rows)
+    requests.generation.fill_(1)
+    requests.status.copy_(torch.tensor([RUNNING, RUNNING, 0, 0], dtype=torch.int32))
+    requests.consumed_tokens.copy_(torch.tensor([0, 10, 0, 0], dtype=torch.int64))
+    requests.pending_token.fill_(-1)
+
+    inputs = BatchInputs.allocate(tokens, 2, "cpu", capacity=rows)
+    inputs.live_rows.fill_(2)
+    inputs.row_slot_ids[:rows].copy_(torch.tensor([0, 1, 0, 0], dtype=torch.int32))
+    inputs.row_generations[:rows].fill_(1)
+    inputs.request_state_rows[:, 0].copy_(torch.tensor([1, 2, 0, 0], dtype=torch.int64))
+    inputs.query_lengths[:rows].copy_(torch.tensor([lane0_len, lane1_len, 0, 0], dtype=torch.int32))
+    inputs.page_tables.zero_()
+    inputs.token_ids.copy_(raw_tokens)
+
+    pool = SimpleNamespace(memory_capacity=torch.tensor([5, 16]))
+    meta_tmpl = Metadata.allocate(tokens, rows, 2, torch.device("cpu"), samples=rows, max_query_tokens=8)
+    batch = Bison1SpanBatch(
+        inputs,
+        requests,
+        meta_tmpl,
+        mode="prefill",
+        shard=SimpleNamespace(world_size=1),
+        pool=pool,
+        prefill_span_right=raw_span_right,
+    )
+    totals = torch.zeros((1, 2 * rows), dtype=torch.bfloat16)
+    totals[0, 0] = 1.0  # Mark lane 0 invalid; lane 1 remains active.
+    totals[0, rows + 1] = 1.0
+    present = torch.tensor([True, True, False, False])
+    out_meta = batch.begin(totals, present=present)
+    assert out_meta.query_start_loc.tolist() == [0, 0, lane1_len, lane1_len, lane1_len]
+    assert out_meta.token_ids[:lane1_len].tolist() == raw_tokens[lane0_len : lane0_len + lane1_len].tolist()
+    assert out_meta.prefill_span_right is not None
+    assert out_meta.prefill_span_right[:lane1_len].tolist() == [5, 4, 3, 2, 1, 0]
+    assert out_meta.prefill_span_right[lane1_len:].tolist() == [0] * (tokens - lane1_len)
+
+
+def test_paged_span_prefill_validates_metadata_and_split_v_shapes():
+    """paged_span_prefill must fail closed on short metadata or mismatched split-V cache shapes."""
+    from hyperflare_recipes.components.span_paged_attention import paged_span_prefill
+
+    q = torch.zeros((4, 8, 64), dtype=torch.bfloat16)
+    k = torch.zeros((2, 32, 2, 64), dtype=torch.float8_e4m3fn)
+    v_lo = torch.zeros((2, 32, 2, 32), dtype=torch.float8_e4m3fn)
+    v_hi = torch.zeros((2, 32, 2, 32), dtype=torch.float8_e4m3fn)
+    pt = torch.zeros((2,), dtype=torch.int32)
+    lengths = torch.tensor([4], dtype=torch.int32)
+    positions = torch.arange(4, dtype=torch.int32)
+    span_right = torch.zeros(4, dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="leading shapes"):
+        paged_span_prefill(q, k, v_lo[:1], v_hi, pt, lengths, positions, span_right)
+    with pytest.raises(ValueError, match="1D positions"):
+        paged_span_prefill(q, k, v_lo, v_hi, pt, lengths, positions[:2], span_right)
+    with pytest.raises(ValueError, match="1D prefill_span_right"):
+        paged_span_prefill(q, k, v_lo, v_hi, pt, lengths, positions, span_right[:2])
+    with pytest.raises(ValueError, match="1D lengths"):
+        paged_span_prefill(q, k, v_lo, v_hi, pt, torch.empty((0,), dtype=torch.int32), positions, span_right)

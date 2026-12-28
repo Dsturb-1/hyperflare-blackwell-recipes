@@ -762,6 +762,15 @@ def _execute_span_paged_prefill_cute(
     single_request: bool,
     plan_handle: int,
 ) -> None:
+    for name, tensor in (
+        ("q", q),
+        ("k_cache", k_cache),
+        ("v_lo_cache", v_lo_cache),
+        ("v_hi_cache", v_hi_cache),
+        ("output", output),
+    ):
+        if tensor.data_ptr() % 16 != 0:
+            raise ValueError(f"span_paged_prefill_cute requires 16-byte aligned {name}")
     if plan_handle >= 0:
         plan = plan_from_handle(plan_handle)
         state = require_prepared(plan, plan.component_id, output.device)
@@ -833,9 +842,24 @@ def supports_span_paged_prefill_cute(
         key_cache.ndim != 4
         or value_lo_cache.ndim != 4
         or value_hi_cache.ndim != 4
+        or value_lo_cache.shape[:3] != key_cache.shape[:3]
+        or value_hi_cache.shape[:3] != key_cache.shape[:3]
         or int(key_cache.shape[3]) != _CUTE_HEAD_DIM
         or int(value_lo_cache.shape[3]) != _CUTE_HALF_DIM
         or int(value_hi_cache.shape[3]) != _CUTE_HALF_DIM
+    ):
+        return False
+    tokens = int(query.shape[0])
+    batch = 1 if page_table.ndim == 1 else (int(page_table.shape[0]) if page_table.ndim == 2 else 0)
+    if batch <= 0:
+        return False
+    if (
+        positions.ndim != 1
+        or positions.numel() < tokens
+        or prefill_span_right.ndim != 1
+        or prefill_span_right.numel() < tokens
+        or lengths.ndim != 1
+        or lengths.numel() < batch
     ):
         return False
     page_tokens = int(key_cache.shape[1])
@@ -872,11 +896,12 @@ def supports_span_paged_prefill_cute(
         tile_stride = _CUTE_STAGE_ROWS * cache.stride(1)
         if tile_stride <= 0 or cache.stride(0) % tile_stride != 0:
             return False
+    for tensor in (query, key_cache, value_lo_cache, value_hi_cache):
+        if any((s * tensor.element_size()) % 16 != 0 for s in tensor.stride()[:-1]):
+            return False
     if not torch.compiler.is_compiling() and get_proxy_mode() is None:
         for tensor in (query, key_cache, value_lo_cache, value_hi_cache):
             if tensor.data_ptr() % 16 != 0:
-                return False
-            if any((s * tensor.element_size()) % 16 != 0 for s in tensor.stride()[:-1]):
                 return False
     return True
 

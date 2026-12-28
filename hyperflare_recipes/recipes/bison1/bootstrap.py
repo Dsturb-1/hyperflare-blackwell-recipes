@@ -8,13 +8,12 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.frontend import annotated_template_asset
-from ignition.preparation.persistent import persistent_copy, persistent_zeros
+from ignition.preparation.persistent import persistent_zeros
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.frontend_assets import verified_text_asset
@@ -25,8 +24,8 @@ from hyperflare_recipes.components.head_norm_rope import (
     rotary_cos_sin,
 )
 from hyperflare_recipes.components.paged_attention import PreparedPagedKVWriter
+from hyperflare_recipes.components.paged_batch import PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
-from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.span_paged_attention import paged_span_prefill
 from hyperflare_recipes.recipes.gemma4.attention import (
@@ -40,11 +39,12 @@ from hyperflare_recipes.recipes.gemma4.bootstrap import (
     PreparationConfig as Gemma4PreparationConfig,
     prepare_rank as prepare_gemma4_rank,
 )
-from hyperflare_recipes.recipes.gemma4.decoder import PreparedDecoder
+from hyperflare_recipes.recipes.gemma4.decoder import PreparedDecoder, SoftcappedResume
+from hyperflare_recipes.recipes.gemma4.frontend import chat_template_asset
 
 from .config import Bison1Config
 from .contract import prepare as prepare_contract
-from .decoder import FP32HeadProjection, fp32_lm_head_logits, require_fp32_lm_head
+from .decoder import require_fp32_lm_head
 from .frontend import DECISION_TEMPLATE, build_decision_settings, resolve_slot_token_ids
 from .recipe import (
     BISON1_EXTRA_PREFILL_CAPACITIES,
@@ -53,6 +53,7 @@ from .recipe import (
     build_gemma4_parameters,
 )
 from .staged import (
+    PREFILL_TILE_TOKENS,
     build_bison1_tiled_stages,
     resolve_prefill_tile_size,
     run_full_attn_mlp_tile,
@@ -60,6 +61,27 @@ from .staged import (
     run_sliding_tile,
 )
 from .weights import validate_bison1_weight_plan
+
+
+class Bison1SpanBatch(PreparedBatch):
+    """Packed batch metadata that compacts `prefill_span_right` alongside active prefill lanes."""
+
+    def __init__(self, *args, prefill_span_right: torch.Tensor, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._prefill_span_right = prefill_span_right
+
+    def begin(self, totals, *, present, inputs=None):
+        metadata, source_offsets = self._begin(totals, present=present, inputs=inputs)
+        if self.mode == "prefill":
+            live = torch.arange(self.tokens, device=metadata.positions.device) < metadata.live_counts[0]
+            uploaded = (
+                self._prefill_span_right[: self.tokens]
+                if source_offsets is None
+                else self._prefill_span_right[source_offsets]
+            )
+            span_right = torch.where(live, uploaded, 0)
+            return replace(metadata, prefill_span_right=span_right)
+        return metadata
 
 
 class Bison1FullPrefillAttention:
@@ -326,6 +348,11 @@ class Bison1FullPrefillAttention:
                 head_dim=self.dim,
                 eps=self.eps,
             )
+            span_right = (
+                metadata.prefill_span_right
+                if metadata.prefill_span_right is not None
+                else self.prefill_span_right
+            )
             self.writer_v(lo, hi, cache_metadata.slots)
             self.writer_k(key, hi, cache_metadata.slots)
             return self._attend_query(
@@ -334,10 +361,15 @@ class Bison1FullPrefillAttention:
                 page_table_row=page_table,
                 lengths=cache_metadata.lengths,
                 positions=metadata.positions,
-                span_right=self.prefill_span_right,
+                span_right=span_right,
                 query_start_loc=metadata.query_start_loc,
                 max_query_tokens=self.max_query_tokens,
             )
+        span_right = (
+            metadata.prefill_span_right
+            if metadata.prefill_span_right is not None
+            else self.prefill_span_right
+        )
         self.write_kv(source, cos, sin, slots=cache_metadata.slots)
         return self.attend(
             source,
@@ -346,34 +378,25 @@ class Bison1FullPrefillAttention:
             page_table_row=page_table,
             lengths=cache_metadata.lengths,
             positions=metadata.positions,
-            span_right=self.prefill_span_right,
+            span_right=span_right,
             query_start_loc=metadata.query_start_loc,
             max_query_tokens=self.max_query_tokens,
         )
 
 
-_FP32HeadProjection = FP32HeadProjection
-
-
-class Bison1FP32Resume(PreparedResume):
-    """Resume graph using persistent FP32 lm_head scoring for Bison-1."""
-
-    def __init__(self, weights, *args, softcap: float | None = None, head_fp32: torch.Tensor | None = None, **kwargs):
-        kwargs.setdefault("logits_dtype", torch.float32)
-        super().__init__(weights, *args, **kwargs)
-        head = head_fp32 if head_fp32 is not None else persistent_copy(weights.head.to(torch.float32))
-        self.softcap = softcap
-        self.projection = _FP32HeadProjection(head, softcap=self.softcap)
-
-
 class Bison1PreparedDecoder(PreparedDecoder):
-    """Gemma 4 decoder customized with Bison-1 PrefixLM full-attention and persistent FP32 lm_head."""
+    """Gemma 4 decoder customized with Bison-1 PrefixLM full-attention and FP32 lm_head logits."""
 
-    def __init__(self, *args, prefill_span_right: torch.Tensor, head_fp32_cache: list[tuple[torch.Tensor, torch.Tensor]], **kwargs):
+    def __init__(self, *args, prefill_span_right: torch.Tensor, **kwargs):
         mode = kwargs["mode"]
         scratch = args[1]
         tokens = scratch.activations.shape[0]
         tile_size = resolve_prefill_tile_size(tokens) if mode == "prefill" else None
+        if mode == "prefill" and tokens > PREFILL_TILE_TOKENS and tile_size is None:
+            raise ValueError(
+                f"Bison-1 prefill capacity {tokens} exceeds {PREFILL_TILE_TOKENS} and is not "
+                "divisible by a supported tile size (8192 or 4096)"
+            )
         self.prefill_tokens = tokens
         self.prefill_tile_size = tile_size
         self.full_prefill_span_right = prefill_span_right[:tokens]
@@ -385,31 +408,12 @@ class Bison1PreparedDecoder(PreparedDecoder):
         super().__init__(
             *args,
             full_prefill_attn_factory=attn_factory,
-            create_head=False,
+            create_head=True,
             layer_tokens=tile_size,
             use_prepared_rms_norm=True,
             use_compact_rope=True,
             **kwargs,
         )
-        self._head_weight_fp32 = _cached_fp32_head(self.weights.head, head_fp32_cache)
-        if self.sample:
-            self.head = SimpleNamespace(gather=SimpleNamespace(runtime=None))
-            fp32_logits = declaration_tensor(
-                kwargs["examples"],
-                "bison1.fp32_logits",
-                tuple(self.scratch.logits.shape),
-                torch.float32,
-                self.scratch.logits.device,
-            )
-            self.scratch = replace(self.scratch, logits=fp32_logits)
-
-    def _run_prompt_scoring(self, normalized: torch.Tensor) -> None:
-        for start, count, _projection, reduction in self.scoring.parts:
-            scores = fp32_lm_head_logits(normalized[start : start + count], self._head_weight_fp32, softcap=self.softcap)
-            reduction(scores.to(torch.bfloat16))
-
-    def _project_sampled_logits(self, sampled: torch.Tensor) -> torch.Tensor:
-        return fp32_lm_head_logits(sampled, self._head_weight_fp32, softcap=self.softcap)
 
     def __call__(self, metadata):
         if self.prefill_tile_size is None:
@@ -425,7 +429,8 @@ class Bison1PreparedDecoder(PreparedDecoder):
         pos_tiles = m.positions.view(num_tiles, tile_size)
         sliding_cs_tiles = rotary_cos_sin(m.positions, self.sliding_rotary_inv_freq).view(num_tiles, tile_size, -1)
         full_cs_tiles = rotary_cos_sin(m.positions, self.full_rotary_inv_freq).view(num_tiles, tile_size, -1)
-        span_tiles = self.full_prefill_span_right.view(num_tiles, tile_size)
+        span_source = m.prefill_span_right if m.prefill_span_right is not None else self.full_prefill_span_right
+        span_tiles = span_source.view(num_tiles, tile_size)
         slot_tiles = cache_meta.slots.view(num_tiles, tile_size)
         tile_offsets = torch.arange(0, tokens, tile_size, dtype=torch.int64, device=m.positions.device).view(num_tiles, 1)
 
@@ -480,17 +485,6 @@ class Bison1PreparedGeneration(PreparedGeneration):
         return build_bison1_tiled_stages(self)
 
 
-def _cached_fp32_head(
-    head: torch.Tensor, cache: list[tuple[torch.Tensor, torch.Tensor]]
-) -> torch.Tensor:
-    for source, cached in cache:
-        if source is head:
-            return cached
-    cached = head if head.dtype == torch.float32 else persistent_copy(head.to(torch.float32))
-    cache.append((head, cached))
-    return cached
-
-
 def _to_gemma4_config(common_kwargs: dict, *, devices, hosts, minimum_pages, hub_cache) -> Gemma4PreparationConfig:
     gemma4_params = build_gemma4_parameters(common_kwargs["parameters"])
     merged = {
@@ -529,30 +523,27 @@ def prepare(
         hub_cache=hub_cache,
     )
 
-    head_fp32_cache: list[tuple[torch.Tensor, torch.Tensor]] = []
+    span_holder: list[torch.Tensor] = []
 
     def _extra_buffers(tokens: int, device: torch.device) -> dict[str, torch.Tensor]:
-        return {"prefill_span_right": persistent_zeros((tokens,), torch.int32, device)}
+        span = persistent_zeros((tokens,), torch.int32, device)
+        span_holder[:] = [span]
+        return {"prefill_span_right": span}
 
     def _decoder_extra_kwargs(extra_buffers: dict[str, torch.Tensor], _mode: str) -> dict:
-        return {
-            "prefill_span_right": extra_buffers["prefill_span_right"],
-            "head_fp32_cache": head_fp32_cache,
-        }
+        return {"prefill_span_right": extra_buffers["prefill_span_right"]}
 
-    def _resume_cls(weights, *args, **kwargs):
-        return Bison1FP32Resume(
-            weights,
-            *args,
-            head_fp32=_cached_fp32_head(weights.head, head_fp32_cache),
-            **kwargs,
-        )
+    def _batch_cls(*args, **kwargs):
+        return Bison1SpanBatch(*args, prefill_span_right=span_holder[0], **kwargs)
 
-    def _finalize_server_config(server_config: dict, assets: dict, snap: Path, _cfg) -> None:
+    def _chat_template_fn(snap: Path, model_cfg):
         chat_tpl = snap / "chat_template.jinja"
         if chat_tpl.is_file():
             patch_path = Path(__file__).resolve().parent.parent / "gemma4" / "assets" / "chat_template.google.patch.json"
-            assets["chat_template"] = annotated_template_asset(chat_tpl.read_bytes(), patch_path)
+            return annotated_template_asset(chat_tpl.read_bytes(), patch_path)
+        return chat_template_asset(model_cfg.hidden, cache_dir=hub_cache)
+
+    def _finalize_server_config(server_config: dict, assets: dict, snap: Path, _cfg) -> None:
         assets["decision_template"] = verified_text_asset(DECISION_TEMPLATE)
         slot_ids = resolve_slot_token_ids(snap, bison_cfg.slot_decision.n_slots)
         server_config["frontend"]["decision"] = build_decision_settings(bison_cfg, slot_token_ids=slot_ids)
@@ -566,8 +557,11 @@ def prepare(
         core_storage=core_storage,
         model_config=bison_cfg.model,
         decoder_cls=Bison1PreparedDecoder,
-        resume_cls=_resume_cls,
+        resume_cls=SoftcappedResume,
         generation_cls=Bison1PreparedGeneration,
+        batch_cls=_batch_cls,
+        logits_dtype=torch.float32,
+        chat_template_fn=_chat_template_fn,
         extra_buffers_fn=_extra_buffers,
         extra_prefill_fields=("prefill_span_right",),
         decoder_extra_kwargs_fn=_decoder_extra_kwargs,

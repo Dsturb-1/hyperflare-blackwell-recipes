@@ -260,24 +260,26 @@ def test_bison1_tiled_headroom_fits_131k_on_sm120():
     assert (2 << 30) < adjusted < (4 << 30)
 
 
-def test_fp32_head_projection_is_picklable():
-    import pickle
-    import torch
-    from hyperflare_recipes.recipes.bison1.decoder import FP32HeadProjection
+def test_bison1_parameters_fail_closed_on_kv_dtype_and_unaligned_large_chunk():
+    from dataclasses import replace
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes.bison1.recipe import RECIPE as BISON1
 
-    weight = torch.randn(8, 4, dtype=torch.float32)
-    proj = FP32HeadProjection(weight, softcap=30.0)
-    restored = pickle.loads(pickle.dumps(proj))
-    hidden = torch.randn(2, 4, dtype=torch.bfloat16)
-    torch.testing.assert_close(proj(hidden), restored(hidden))
+    assert BISON1.parameters.kv_cache_dtype.supported_dtypes == ("fp8",)
+    assert BISON1.parameters.prompt_logprobs is None
+    assert all(ckpt.expansion_bytes == 0 for ckpt in BISON1.checkpoints)
+
+    ctx = ParameterContext(recipe=BISON1)
+    bad_chunk = replace(BISON1.parameters, prefill_chunk=10240)
+    with pytest.raises(ValueError, match="multiple of 4096"):
+        bad_chunk.validate(ctx)
+    replace(BISON1.parameters, prefill_chunk=12288).validate(ctx)
 
 
 def test_bison1_intermediate_prefill_capacities_opt_in_only():
     from ignition.components.capacity import prefill_capacities
-    from hyperflare_recipes.recipes.bison1.recipe import (
-        BISON1_EXTRA_PREFILL_CAPACITIES,
-        merge_prefill_capacities,
-    )
+    from hyperflare_recipes.recipes.bison1.recipe import BISON1_EXTRA_PREFILL_CAPACITIES
+    from hyperflare_recipes.recipes.gemma4.config import merge_prefill_capacities
     from hyperflare_recipes.recipes.bison1.staged import resolve_prefill_tile_size
 
     assert BISON1_EXTRA_PREFILL_CAPACITIES == (128, 192, 384, 768, 1536, 3072, 6144, 12288)
@@ -392,8 +394,8 @@ def test_bison1_terminal_prefill_capacity_threshold():
     )
     from hyperflare_recipes.recipes.bison1.recipe import (
         BISON1_EXTRA_PREFILL_CAPACITIES,
-        merge_prefill_capacities,
     )
+    from hyperflare_recipes.recipes.gemma4.config import merge_prefill_capacities
     from hyperflare_recipes.recipes.gemma4.bootstrap import _resolve_prefill_capacities
 
     base_caps = prefill_capacities(131072)

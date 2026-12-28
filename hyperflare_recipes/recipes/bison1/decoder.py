@@ -37,14 +37,3 @@ def fp32_lm_head_logits(hidden, weight, *, softcap: float | None = 30.0):
             raise ValueError(f"final_logit_softcapping must be positive, got {softcap}")
         logits = torch.tanh(logits / float(softcap)) * float(softcap)
     return logits
-
-
-class FP32HeadProjection:
-    """Picklable FP32 lm_head projection callable for CompilePool workers."""
-
-    def __init__(self, head_fp32, *, softcap: float | None = None):
-        self.head_fp32 = head_fp32
-        self.softcap = softcap
-
-    def __call__(self, hidden):
-        return fp32_lm_head_logits(hidden, self.head_fp32, softcap=self.softcap)

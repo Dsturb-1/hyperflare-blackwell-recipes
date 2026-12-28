@@ -621,6 +621,7 @@ class Metadata:
     live_counts: torch.Tensor
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
+    prefill_span_right: torch.Tensor | None = None
     steering_scale: torch.Tensor | None = field(default=None, kw_only=True)
     mixed_prompt_row: torch.Tensor | None = None
     mixed_decode_width: int | None = None

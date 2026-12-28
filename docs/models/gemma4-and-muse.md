@@ -183,3 +183,29 @@
 - **Flags:** `--packed-prefill` (opt-in text-only packed `TERMINAL_PREFILL`),
   `--mixed-prefill` (ordinary width-1 and speculative Assistant MTP `width > 1`
   `MIXED` graphs), and `--native-dense-activations`.
+
+## `bison1` (`bison-1`, `bison-1-nvfp4`)
+
+- **Checkpoints and topology:** `baselabs/bison-1@c76ff8c1` (BF16, 65.4 GiB
+  stored) and `Dsturb/bison-1-NVFP4@f88b389d` (NVFP4 MLP-only, 32.6 GiB stored),
+  text-only **single-GPU (`TP=1`)**, 131,072-token context, 128-token FP8 KV
+  pages (`--kv-cache-dtype fp8` only), default concurrency 16 (max 64),
+  default 131,072-token `prefill_chunk` (chunks above 8,192 must be 4,096-aligned),
+  `--packed-prefill` enabled by default (`(2,128,256)` through `(16,128,2048)`),
+  and no `--prompt-logprobs` (decision scoring uses `terminal_prefill` +
+  `logprob_token_ids`). Sampling defaults (`temperature=1.0`, `top_p=0.95`,
+  `top_k=64`, remaining parameters neutral) follow `baselabs/bison-1`'s
+  `generation_config.json`.
+- **Tiled 131k PrefixLM and FP32 readout:** Full-attention layers (10 of 60)
+  bind `PREFILL_SPAN_RIGHT` and run block-bidirectional paged prefill attention
+  via `components/span_paged_attention.py` (Triton for short/warm suffixes,
+  SM120 CuTe DSL BF16-MMA 3-stage TMA for cold `>128`-token prefills); capacities
+  above 8,192 execute via intra-layer tiled `CompiledStage` (`TILE=8192`) with
+  hoisted compact RoPE tables. `PreparedVocabularyProjection` and
+  `SoftcappedResume` project BF16 `lm_head` weights directly into FP32 logits
+  with Gemma 4 softcapping (`30.0`), avoiding a duplicate FP32 weight copy.
+- **Qualification status:** `bison-1-nvfp4` is qualified on single-GPU SM120
+  (72/72 compiled CUDA graph bitwise replay, 948/948 `avbiswas/bev-decision`
+  parity against BF16, exact 1536..130,502 HTTP 200 and 132,000 HTTP 400
+  boundaries, cold throughput across Dataset/8k/32k/64k/100k/128k). `bison-1`
+  (BF16) is unit-tested on config, contract, and weight-plan validation only.
