@@ -205,7 +205,7 @@ class Bison1FullPrefillAttention:
             and self.max_query_tokens > 128
             and source.device.type == "cuda"
         ):
-            from hyperflare_recipes.components._span_paged_attention_cute import (
+            from hyperflare_recipes.components._span_paged_attention_cute_dispatch import (
                 PreparedSpanPagedPrefill,
                 is_sm120,
             )

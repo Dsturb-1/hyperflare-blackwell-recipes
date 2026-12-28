@@ -609,7 +609,7 @@ def test_cuda_sm120_cute_bison1_geometry_matches_sdpa_and_cudagraph():
     - Bit-exact torch.compile(fullgraph=True) and torch.cuda.CUDAGraph capture/replay.
     """
     from hyperflare_recipes.components.span_paged_attention import paged_span_prefill
-    from hyperflare_recipes.components._span_paged_attention_cute import (
+    from hyperflare_recipes.components._span_paged_attention_cute_dispatch import (
         supports_span_paged_prefill_cute,
     )
 
@@ -767,7 +767,9 @@ def test_cuda_sm120_cute_packed_multi_request_cold_matches_reference():
 
     # Direct packed zero-store check: active q_len > 0 with lengths[b] == 0, all -1 page table,
     # and NaN-pre-filled output buffer must store deterministic zeros without NaN leakage.
-    from hyperflare_recipes.components._span_paged_attention_cute import _execute_span_paged_prefill_cute
+    from hyperflare_recipes.components._span_paged_attention_cute_dispatch import (
+        _execute_span_paged_prefill_cute,
+    )
 
     zero_out = torch.full_like(q_packed, float("nan"))
     zero_lengths = torch.tensor([0, 0, 0, 0], dtype=torch.int32, device=device)

@@ -21,11 +21,24 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 try:
-    from . import _span_paged_attention_cute as _CUTE_BACKEND
+    from . import _span_paged_attention_cute_dispatch as _CUTE_BACKEND
 except ImportError:
     _CUTE_BACKEND = None
+
+_DUMMY_QSL_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _dummy_qsl(device: torch.device) -> torch.Tensor:
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return torch.empty((2,), dtype=torch.int32, device=device)
+    buf = _DUMMY_QSL_CACHE.get(device)
+    if buf is None:
+        buf = torch.zeros((2,), dtype=torch.int32, device=device)
+        _DUMMY_QSL_CACHE[device] = buf
+    return buf
 
 
 @triton.jit
@@ -376,7 +389,7 @@ def paged_span_prefill(
     else:
         if lengths.numel() < 1:
             raise ValueError("single-request paged_span_prefill requires 1D lengths with >= 1 element")
-        qsl = torch.empty((2,), dtype=torch.int32, device=device)
+        qsl = _dummy_qsl(device)
         max_req_tokens = tokens if max_query_tokens is None else int(max_query_tokens)
         if max_req_tokens <= 0:
             raise ValueError(f"max_query_tokens must be positive, got {max_req_tokens}")
