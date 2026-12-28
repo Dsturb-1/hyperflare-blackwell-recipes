@@ -339,7 +339,7 @@ class Bison1FullPrefillAttention:
 
     def __call__(self, source, cos, sin=None, *, metadata, cache_metadata, **_unused):
         page_table = metadata.page_table[0] if metadata.page_table.shape[0] == 1 else metadata.page_table
-        if self.qk_proj is not None:
+        if self.qk_proj is not None and source.is_cuda:
             tokens = source.shape[0]
             cos_sin = self._pack_cos_sin(cos, sin)
             query, key, lo, hi = qk_gemma4_norm_rope_keqv(
@@ -394,13 +394,21 @@ class Bison1PreparedDecoder(PreparedDecoder):
     def __init__(self, *args, prefill_span_right: torch.Tensor, **kwargs):
         mode = kwargs["mode"]
         scratch = args[1]
+        metadata = args[2] if len(args) > 2 else kwargs["metadata"]
         tokens = scratch.activations.shape[0]
+        rows = metadata.starts.numel()
         tile_size = resolve_prefill_tile_size(tokens) if mode == "prefill" else None
-        if mode == "prefill" and tokens > PREFILL_TILE_TOKENS and tile_size is None:
-            raise ValueError(
-                f"Bison-1 prefill capacity {tokens} exceeds {PREFILL_TILE_TOKENS} and is not "
-                "divisible by a supported tile size (8192 or 4096)"
-            )
+        if mode == "prefill" and tokens > PREFILL_TILE_TOKENS:
+            if rows != 1:
+                raise ValueError(
+                    f"Bison-1 tiled prefill (tokens={tokens} > {PREFILL_TILE_TOKENS}) "
+                    f"requires a single-request graph (rows=1), got rows={rows}"
+                )
+            if tile_size is None:
+                raise ValueError(
+                    f"Bison-1 prefill capacity {tokens} exceeds {PREFILL_TILE_TOKENS} and is not "
+                    "divisible by a supported tile size (8192 or 4096)"
+                )
         self.prefill_tokens = tokens
         self.prefill_tile_size = tile_size
         self.full_prefill_span_right = prefill_span_right[:tokens]
@@ -423,6 +431,10 @@ class Bison1PreparedDecoder(PreparedDecoder):
         if self.prefill_tile_size is None:
             return super().__call__(metadata)
         m = metadata
+        if m.starts.numel() != 1:
+            raise ValueError(
+                f"Bison-1 tiled prefill requires single-request metadata (rows=1), got {m.starts.numel()}"
+            )
         tile_size = self.prefill_tile_size
         tokens = self.prefill_tokens
         num_tiles = tokens // tile_size

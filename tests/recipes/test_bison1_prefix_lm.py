@@ -300,15 +300,18 @@ def test_cuda_tiled_two_pass_paged_span_prefill_matches_unsplit_reference(
         }
     )
     max_err = 0.0
+    mean_err = 0.0
     for row in probe_rows:
         vis_end = prefix_len if row < prefix_len else total_len
         q_row = q[row].float()  # [H, D]
         scores = torch.einsum("hd,shd->hs", q_row, k_exp[:vis_end])
         probs = torch.softmax(scores, dim=-1)
         ref_row = torch.einsum("hs,shd->hd", probs, v_exp[:vis_end])
-        err = float((tiled_out[row].float() - ref_row).abs().max())
-        max_err = max(max_err, err)
+        diff = (tiled_out[row].float() - ref_row).abs()
+        max_err = max(max_err, float(diff.max()))
+        mean_err = max(mean_err, float(diff.mean()))
     assert max_err < 2e-2, f"tiled paged_span_prefill diverged from unsplit reference: max_err={max_err}"
+    assert mean_err < 2e-3, f"tiled paged_span_prefill mean error too high: mean_err={mean_err}"
 
     # Verify warm prefix-cache suffix pass (tiled when suffix > tile_size) matches cold tiled suffix pass identically.
     suf_padded = ((suffix_len + tile_size - 1) // tile_size) * tile_size
@@ -883,3 +886,39 @@ def test_paged_span_prefill_validates_metadata_and_split_v_shapes():
         paged_span_prefill(q, k, v_lo, v_hi, pt, lengths, positions, span_right[:2])
     with pytest.raises(ValueError, match="1D lengths"):
         paged_span_prefill(q, k, v_lo, v_hi, pt, torch.empty((0,), dtype=torch.int32), positions, span_right)
+    with pytest.raises(ValueError, match="key_cache head dim"):
+        paged_span_prefill(q, torch.zeros((2, 32, 2, 32), dtype=torch.float8_e4m3fn), v_lo, v_hi, pt, lengths, positions, span_right)
+    with pytest.raises(ValueError, match="power-of-2 half_dim"):
+        paged_span_prefill(
+            torch.zeros((4, 8, 96), dtype=torch.bfloat16),
+            torch.zeros((2, 32, 2, 96), dtype=torch.float8_e4m3fn),
+            torch.zeros((2, 32, 2, 48), dtype=torch.float8_e4m3fn),
+            torch.zeros((2, 32, 2, 48), dtype=torch.float8_e4m3fn),
+            pt,
+            lengths,
+            positions,
+            span_right,
+        )
+    with pytest.raises(ValueError, match="integer positions"):
+        paged_span_prefill(q, k, v_lo, v_hi, pt, lengths, positions.float(), span_right)
+    with pytest.raises(ValueError, match="contiguous 1D positions"):
+        paged_span_prefill(q, k, v_lo, v_hi, pt, lengths, torch.arange(8, dtype=torch.int32)[::2], span_right)
+    with pytest.raises(ValueError, match="unit inner stride"):
+        paged_span_prefill(q, k, v_lo, v_hi, torch.zeros((4,), dtype=torch.int32)[::2], lengths, positions, span_right)
+
+
+def test_bison1_prepared_decoder_rejects_multi_request_tiled_prefill():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.bison1.bootstrap import Bison1PreparedDecoder
+
+    scratch = SimpleNamespace(activations=torch.empty((16384, 4), dtype=torch.bfloat16))
+    metadata = SimpleNamespace(starts=torch.zeros((2,), dtype=torch.int32))
+    with pytest.raises(ValueError, match="single-request graph"):
+        Bison1PreparedDecoder(
+            None,
+            scratch,
+            metadata,
+            None,
+            mode="prefill",
+            prefill_span_right=torch.zeros((16384,), dtype=torch.int32),
+        )

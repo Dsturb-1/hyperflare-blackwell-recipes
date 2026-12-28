@@ -151,14 +151,14 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
 
 def build_gemma4_parameters(params):
     """Project Bison-1 parameters onto text-only Gemma 4 preparation parameters."""
-    from hyperflare_recipes.recipes.gemma4.recipe import Gemma4Parameters, RECIPE as GEMMA4_RECIPE
+    from hyperflare_recipes.recipes.gemma4.recipe import RECIPE as GEMMA4_RECIPE
 
     vision = (
         replace(GEMMA4_RECIPE.parameters.vision, language_model_only=True, image_concurrency=None)
         if GEMMA4_RECIPE.parameters.vision is not None
         else None
     )
-    gemma4_params = replace(
+    return replace(
         GEMMA4_RECIPE.parameters,
         max_concurrency=params.max_concurrency,
         max_concurrency_limit=params.max_concurrency_limit,
@@ -171,9 +171,6 @@ def build_gemma4_parameters(params):
         speculation=None,
         vision=vision,
     )
-    if not isinstance(gemma4_params, Gemma4Parameters):
-        raise TypeError("Expected Gemma4Parameters for shared Gemma 4 preparation")
-    return gemma4_params
 
 
 RECIPE = Recipe(

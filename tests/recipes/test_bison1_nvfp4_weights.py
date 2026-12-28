@@ -64,3 +64,17 @@ def test_rejects_quantized_attention_lm_head_or_unsupported_fp8():
     cfg_fp8 = Bison1Config.from_dict(fp8, readout_raw=_readout_raw())
     with pytest.raises(ValueError, match="SM120 NVFP4"):
         validate_bison1_weight_plan(cfg_fp8)
+
+
+def test_rejects_wrong_prefix_or_out_of_range_layer_indices_with_matching_count():
+    from dataclasses import replace
+
+    cfg = Bison1Config.from_dict(_bison1_raw_config(nvfp4=True), readout_raw=_readout_raw())
+    tampered = dict(cfg.model.quantization)
+    # Replace one valid MLP projection with an out-of-range layer index keeping total count == 180.
+    removed = f"{cfg.model.text_prefix}.layers.0.mlp.gate_proj"
+    spec = tampered.pop(removed)
+    tampered[f"{cfg.model.text_prefix}.layers.{cfg.model.num_layers}.mlp.gate_proj"] = spec
+    bad_cfg = replace(cfg, model=replace(cfg.model, quantization=tampered))
+    with pytest.raises(ValueError, match="exact MLP layer coverage"):
+        validate_bison1_weight_plan(bad_cfg)

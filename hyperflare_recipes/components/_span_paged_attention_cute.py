@@ -952,7 +952,11 @@ def launch_span_paged_prefill_cute(
     pt_2d = page_table.unsqueeze(0) if page_table.ndim == 1 else page_table
     single_request = int(batch) == 1
     eff_lengths = lengths[:1] if single_request else lengths
-    eff_qsl = eff_lengths if single_request or query_start_loc is None else query_start_loc
+    eff_qsl = (
+        torch.empty((2,), dtype=torch.int32, device=query.device)
+        if single_request or query_start_loc is None
+        else query_start_loc
+    )
     _execute_span_paged_prefill_cute(
         query,
         key_cache,

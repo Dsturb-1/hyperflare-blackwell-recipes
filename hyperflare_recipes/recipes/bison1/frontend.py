@@ -81,11 +81,8 @@ def build_decision_settings(
     *,
     slot_token_ids: Sequence[int],
     prefix_boundary_token_id: int | None = None,
-    has_template: bool = True,
 ) -> dict:
     """Build generic `FrontendSettings.decision` metadata from validated Bison-1 config."""
-    if type(has_template) is not bool:
-        raise TypeError("decision has_template must be a bool")
     max_slots = config.slot_decision.n_slots
     ids = [int(tok) for tok in slot_token_ids]
     if not ids or len(ids) > max_slots:
@@ -95,7 +92,7 @@ def build_decision_settings(
     if any(tok < 0 or tok >= config.model.vocabulary for tok in ids):
         raise ValueError("slot_token_ids contains out-of-vocabulary token ID")
     result: dict = {
-        "has_template": has_template,
+        "has_template": True,
         "max_slots": max_slots,
         "slot_token_ids": ids,
     }

@@ -57,11 +57,18 @@ def validate_bison1_weight_plan(config: Bison1Config) -> Bison1WeightPlan:
                 f"unexpected quantized layer {name!r}"
             )
 
-    expected_mlp = config.model.num_layers * len(_ALLOWED_NVFP4_MLP_SUFFIXES)
-    if len(quant) != expected_mlp:
+    expected_keys = {
+        f"{config.model.text_prefix}.layers.{i}.mlp.{proj}"
+        for i in range(config.model.num_layers)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+    actual_keys = set(quant)
+    if actual_keys != expected_keys:
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
         raise ValueError(
-            f"Bison-1 nvfp4_mlp_only expects all {expected_mlp} MLP projections quantized, "
-            f"got {len(quant)}"
+            f"Bison-1 nvfp4_mlp_only expects exact MLP layer coverage ({len(expected_keys)} projections); "
+            f"missing={len(missing)} (e.g. {missing[:3]}), extra={len(extra)} (e.g. {extra[:3]})"
         )
 
     return Bison1WeightPlan(

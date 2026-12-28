@@ -283,6 +283,33 @@ def paged_span_prefill(
         raise ValueError(
             "paged_span_prefill requires value_lo_cache and value_hi_cache leading shapes to match key_cache"
         )
+    device = query.device
+    for name, tensor in (
+        ("key_cache", key_cache),
+        ("value_lo_cache", value_lo_cache),
+        ("value_hi_cache", value_hi_cache),
+        ("page_table", page_table),
+        ("lengths", lengths),
+        ("positions", positions),
+        ("prefill_span_right", prefill_span_right),
+    ):
+        if tensor.device != device:
+            raise ValueError(f"paged_span_prefill requires {name} on {device}, got {tensor.device}")
+    if query_start_loc is not None and query_start_loc.device != device:
+        raise ValueError(f"paged_span_prefill requires query_start_loc on {device}, got {query_start_loc.device}")
+    int_dtypes = (torch.int32, torch.int64)
+    for name, tensor in (
+        ("page_table", page_table),
+        ("lengths", lengths),
+        ("positions", positions),
+        ("prefill_span_right", prefill_span_right),
+    ):
+        if tensor.dtype not in int_dtypes:
+            raise ValueError(f"paged_span_prefill requires integer {name} (int32/int64), got {tensor.dtype}")
+    if query_start_loc is not None and query_start_loc.dtype not in int_dtypes:
+        raise ValueError(
+            f"paged_span_prefill requires integer query_start_loc (int32/int64), got {query_start_loc.dtype}"
+        )
     tokens, num_heads, dim = query.shape
     page_tokens = key_cache.shape[1]
     kv_heads = key_cache.shape[2]
@@ -292,23 +319,32 @@ def paged_span_prefill(
         raise ValueError(f"paged_span_prefill backend must be 'auto', 'cute', or 'triton', got {backend!r}")
     if dim % 2 != 0:
         raise ValueError(f"paged_span_prefill requires even head_dim, got {dim}")
-    if value_lo_cache.shape[3] != dim // 2 or value_hi_cache.shape[3] != dim // 2:
-        raise ValueError(f"split value cache head dims must equal dim // 2 ({dim // 2})")
+    half_dim = dim // 2
+    if half_dim <= 0 or (half_dim & (half_dim - 1)) != 0:
+        raise ValueError(f"paged_span_prefill requires power-of-2 half_dim (dim // 2), got {half_dim}")
+    if key_cache.shape[3] != dim:
+        raise ValueError(f"key_cache head dim must equal query head dim ({dim}), got {key_cache.shape[3]}")
+    if value_lo_cache.shape[3] != half_dim or value_hi_cache.shape[3] != half_dim:
+        raise ValueError(f"split value cache head dims must equal dim // 2 ({half_dim})")
     if num_heads % kv_heads != 0:
         raise ValueError(f"num_heads ({num_heads}) must be divisible by kv_heads ({kv_heads})")
     if page_tokens % block_n != 0:
         raise ValueError(f"page_tokens ({page_tokens}) must be a multiple of BLOCK_N ({block_n})")
-    if positions.ndim != 1 or positions.numel() < tokens:
-        raise ValueError(f"paged_span_prefill requires 1D positions with >= {tokens} elements")
-    if prefill_span_right.ndim != 1 or prefill_span_right.numel() < tokens:
-        raise ValueError(f"paged_span_prefill requires 1D prefill_span_right with >= {tokens} elements")
+    if positions.ndim != 1 or positions.numel() < tokens or positions.stride(-1) != 1:
+        raise ValueError(f"paged_span_prefill requires contiguous 1D positions with >= {tokens} elements")
+    if prefill_span_right.ndim != 1 or prefill_span_right.numel() < tokens or prefill_span_right.stride(-1) != 1:
+        raise ValueError(f"paged_span_prefill requires contiguous 1D prefill_span_right with >= {tokens} elements")
+    if page_table.ndim not in (1, 2) or page_table.stride(-1) != 1:
+        raise ValueError(f"page_table must be 1D or 2D with unit inner stride, got {page_table.ndim}D")
+    if lengths.ndim != 1 or lengths.stride(-1) != 1:
+        raise ValueError("paged_span_prefill requires contiguous 1D lengths")
 
     if page_table.ndim == 1:
         batch = 1
         pt = page_table
         stride_pt_b = 0
         max_pages = page_table.shape[0]
-    elif page_table.ndim == 2:
+    else:
         batch = page_table.shape[0]
         if batch <= 0:
             raise ValueError(f"page_table batch dimension must be positive, got {batch}")
@@ -319,15 +355,18 @@ def paged_span_prefill(
             pt = page_table
             stride_pt_b = page_table.stride(0)
         max_pages = page_table.shape[1]
-    else:
-        raise ValueError(f"page_table must be 1D or 2D, got {page_table.ndim}D")
 
     if batch > 1:
-        if query_start_loc is None or query_start_loc.ndim != 1 or query_start_loc.numel() != batch + 1:
+        if (
+            query_start_loc is None
+            or query_start_loc.ndim != 1
+            or query_start_loc.numel() != batch + 1
+            or query_start_loc.stride(-1) != 1
+        ):
             raise ValueError(
-                f"packed paged_span_prefill (batch={batch}) requires 1D query_start_loc of length {batch + 1}"
+                f"packed paged_span_prefill (batch={batch}) requires contiguous 1D query_start_loc of length {batch + 1}"
             )
-        if lengths.ndim != 1 or lengths.numel() != batch:
+        if lengths.numel() != batch:
             raise ValueError(f"packed paged_span_prefill (batch={batch}) requires 1D lengths of length {batch}")
         qsl = query_start_loc
         max_req_tokens = tokens if max_query_tokens is None else int(max_query_tokens)
@@ -335,9 +374,9 @@ def paged_span_prefill(
             raise ValueError(f"max_query_tokens must be positive, got {max_req_tokens}")
         output = torch.zeros_like(query)
     else:
-        if lengths.ndim != 1 or lengths.numel() < 1:
+        if lengths.numel() < 1:
             raise ValueError("single-request paged_span_prefill requires 1D lengths with >= 1 element")
-        qsl = lengths
+        qsl = torch.empty((2,), dtype=torch.int32, device=device)
         max_req_tokens = tokens if max_query_tokens is None else int(max_query_tokens)
         if max_req_tokens <= 0:
             raise ValueError(f"max_query_tokens must be positive, got {max_req_tokens}")
