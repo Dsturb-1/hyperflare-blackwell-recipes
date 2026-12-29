@@ -684,12 +684,59 @@ def test_cuda_sm120_cute_bison1_geometry_matches_sdpa_and_cudagraph():
     torch.cuda.synchronize()
     assert torch.equal(eager_out.view(torch.uint16), comp_out.view(torch.uint16))
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        cg_out = compiled_cute(q, k_cache, v_lo_cache, v_hi_cache, page_table, lengths, positions, span_right)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(eager_out.view(torch.uint16), cg_out.view(torch.uint16))
+    # Unprepared standalone fallback must refuse CUDA graph capture.
+    with pytest.raises(RuntimeError, match="without a prepared plan_handle"):
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            compiled_cute(q, k_cache, v_lo_cache, v_hi_cache, page_table, lengths, positions, span_right)
+
+    # Graph capture succeeds bit-exact with a prepared plan handle.
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components._span_paged_attention_cute_dispatch import PreparedSpanPagedPrefill
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
+        span_plan = PreparedSpanPagedPrefill(
+            num_heads=num_heads,
+            kv_heads=kv_heads,
+            page_size=int(k_cache.shape[1]),
+            single_request=True,
+            positions_dtype=positions.dtype,
+            span_right_dtype=span_right.dtype,
+            device=device,
+            session=session,
+            name="test.span_prefill",
+        )
+        session.freeze()
+
+        @torch.compile(fullgraph=True)
+        def compiled_cute_prepared(qt, kc, vlo, vhi, pt, ln, pos, sr):
+            return paged_span_prefill(
+                qt,
+                kc,
+                vlo,
+                vhi,
+                pt,
+                ln,
+                pos,
+                sr,
+                softmax_scale=1.0,
+                backend="cute",
+                plan_handle=span_plan.handle,
+            )
+
+        warm_out = compiled_cute_prepared(
+            q, k_cache, v_lo_cache, v_hi_cache, page_table, lengths, positions, span_right
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(eager_out.view(torch.uint16), warm_out.view(torch.uint16))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_out = compiled_cute_prepared(
+                q, k_cache, v_lo_cache, v_hi_cache, page_table, lengths, positions, span_right
+            )
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(eager_out.view(torch.uint16), cg_out.view(torch.uint16))
 
 
 @pytest.mark.skipif(not _RUN_CUDA, reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1")
