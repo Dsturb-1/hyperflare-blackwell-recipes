@@ -62,7 +62,10 @@ def resolve_slot_token_ids(snapshot: Path, n_slots: int = 256) -> list[int]:
 
     if not 1 <= n_slots <= len(SLOT_LABELS):
         raise ValueError(f"n_slots must be in [1, {len(SLOT_LABELS)}], got {n_slots}")
-    tokenizer = Tokenizer.from_file(str(Path(snapshot) / "tokenizer.json"))
+    tokenizer_path = Path(snapshot) / "tokenizer.json"
+    if not tokenizer_path.is_file():
+        raise FileNotFoundError(f"missing Bison-1 tokenizer file: {tokenizer_path}")
+    tokenizer = Tokenizer.from_file(str(tokenizer_path))
     ids: list[int] = []
     for label in SLOT_LABELS[:n_slots]:
         encoded = tokenizer.encode(label, add_special_tokens=False).ids
