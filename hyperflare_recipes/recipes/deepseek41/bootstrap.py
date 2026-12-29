@@ -4965,6 +4965,6 @@ def _close_failed_preparation(
     )
     if grammar_delivery is not None:
         grammar_delivery.close()
-    if tables is not None:
+    if tables is not None and hasattr(tables, "close"):
         tables.close()
     tiered.close()
