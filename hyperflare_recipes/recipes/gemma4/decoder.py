@@ -328,6 +328,9 @@ class PreparedLayer:
             image_span_end=image_span_end,
             row_request=row_request,
         )
+        return self.apply_mlp_block(residual, attn_out, metadata=metadata, ple_input=ple_input)
+
+    def apply_mlp_block(self, residual, attn_out, *, metadata=None, ple_input=None):
         hidden_states = residual + self.apply_post_attn_norm(attn_out)
         residual = hidden_states
         normalized = self.apply_pre_ffn_norm(residual)

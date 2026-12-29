@@ -178,6 +178,161 @@ def test_bison1_tiled_stages_rejects_audio_and_forwards_max_query_tokens():
     assert out.shape == hidden.shape
     assert seen["max_query_tokens"] == 8192
 
+    # Multi-row page_table must fail closed on single-request tiled full attention.
+    with pytest.raises(ValueError, match="single-request page_table"):
+        run_full_attn_mlp_tile(
+            layer,
+            hidden,
+            torch.arange(4, dtype=torch.int32),
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            torch.zeros((4,), dtype=torch.int32),
+            torch.zeros((2, 2), dtype=torch.int32),
+            torch.tensor([4, 4], dtype=torch.int32),
+        )
+
+
+def test_bison1_tiled_feature_guard_and_decoder_reject_ple_and_shared_kv(monkeypatch):
+    from types import SimpleNamespace
+    import hyperflare_recipes.recipes.bison1.bootstrap as bison_bootstrap
+    from hyperflare_recipes.recipes.bison1.staged import (
+        build_bison1_tiled_stages,
+        unsupported_bison1_tiled_feature,
+    )
+
+    clean_layer = SimpleNamespace(moe=None, ple_gate=None, is_sliding=True, self_attn=SimpleNamespace(shared_kv=False))
+    clean_dec = SimpleNamespace(
+        prefill_tile_size=8192,
+        mode="prefill",
+        scoring=None,
+        vision=None,
+        audio=None,
+        ple_embedding=None,
+        layers=(clean_layer,),
+    )
+    assert unsupported_bison1_tiled_feature(clean_dec) is None
+
+    for field, value, match in (
+        ("ple_embedding", object(), "per-layer embeddings"),
+        ("audio", object(), "audio"),
+        ("vision", object(), "vision"),
+    ):
+        bad_dec = SimpleNamespace(**{**clean_dec.__dict__, field: value})
+        assert match in (unsupported_bison1_tiled_feature(bad_dec) or "")
+        assert build_bison1_tiled_stages(SimpleNamespace(decoder=bad_dec, context=None, _rows=1)) is None
+
+    shared_kv_layer = SimpleNamespace(
+        moe=None, ple_gate=None, is_sliding=False, self_attn=SimpleNamespace(shared_kv=True)
+    )
+    shared_dec = SimpleNamespace(**{**clean_dec.__dict__, "layers": (shared_kv_layer,)})
+    assert "KV-shared" in (unsupported_bison1_tiled_feature(shared_dec) or "")
+    assert build_bison1_tiled_stages(SimpleNamespace(decoder=shared_dec, context=None, _rows=1)) is None
+
+    # Verify Bison1PreparedDecoder.__init__ raises ValueError when tiled prefill receives PLE or shared KV.
+    def _fake_super_init(self, *args, **kwargs):
+        self.scoring = None
+        self.vision = None
+        self.audio = None
+        self.ple_embedding = kwargs.pop("_test_ple", None)
+        self.layers = kwargs.pop("_test_layers", (clean_layer,))
+
+    monkeypatch.setattr(bison_bootstrap.PreparedDecoder, "__init__", _fake_super_init)
+    scratch = SimpleNamespace(activations=torch.empty((16384, 8), dtype=torch.bfloat16))
+    metadata = SimpleNamespace(starts=torch.zeros((1,), dtype=torch.int32))
+    span_right = torch.zeros((16384,), dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="per-layer embeddings"):
+        bison_bootstrap.Bison1PreparedDecoder(
+            None,
+            scratch,
+            metadata,
+            prefill_span_right=span_right,
+            mode="prefill",
+            _test_ple=object(),
+        )
+    with pytest.raises(ValueError, match="KV-shared"):
+        bison_bootstrap.Bison1PreparedDecoder(
+            None,
+            scratch,
+            metadata,
+            prefill_span_right=span_right,
+            mode="prefill",
+            _test_layers=(shared_kv_layer,),
+        )
+
+
+def test_bison1_tiled_mlp_delegates_to_gemma4_prepared_layer_apply_mlp_block():
+    from hyperflare_recipes.recipes.gemma4.decoder import PreparedLayer
+    from hyperflare_recipes.recipes.bison1.staged import _apply_mlp
+
+    torch.manual_seed(11)
+    hidden_dim = 8
+    inter_dim = 16
+    layer = object.__new__(PreparedLayer)
+    layer.eps = 1e-6
+    layer.post_attention_layernorm = torch.ones(hidden_dim, dtype=torch.bfloat16)
+    layer.pre_feedforward_layernorm = torch.ones(hidden_dim, dtype=torch.bfloat16)
+    layer.post_feedforward_layernorm = torch.ones(hidden_dim, dtype=torch.bfloat16)
+    layer.apply_post_attn_norm = lambda x: x * 1.05
+    layer.apply_pre_ffn_norm = lambda x: x * 0.95
+    layer.apply_post_ffn_norm = lambda x: x * 1.02
+    w_gate = torch.randn(inter_dim, hidden_dim, dtype=torch.bfloat16) * 0.2
+    w_up = torch.randn(inter_dim, hidden_dim, dtype=torch.bfloat16) * 0.2
+    w_down = torch.randn(hidden_dim, inter_dim, dtype=torch.bfloat16) * 0.2
+    layer.gate_proj = lambda x: torch.nn.functional.linear(x, w_gate)
+    layer.up_proj = lambda x: torch.nn.functional.linear(x, w_up)
+    layer.down_proj = lambda x: torch.nn.functional.linear(x, w_down)
+    layer.mlp_reduce = lambda x: x
+    layer.moe = None
+    layer.ple_gate = None
+    layer.layer_scalar = torch.tensor(0.875, dtype=torch.bfloat16)
+
+    residual = torch.randn(6, hidden_dim, dtype=torch.bfloat16)
+    attn_out = torch.randn(6, hidden_dim, dtype=torch.bfloat16)
+    untiled = layer.apply_mlp_block(residual, attn_out)
+    tiled = _apply_mlp(layer, residual, attn_out)
+    assert torch.equal(tiled, untiled)
+
+
+def test_bison1_full_prefill_attention_non_cuda_qk_proj_fallback():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.bison1.bootstrap import Bison1FullPrefillAttention
+
+    attn = object.__new__(Bison1FullPrefillAttention)
+    attn.heads = 2
+    attn.kv_heads = 1
+    attn.dim = 4
+    attn.eps = 1e-6
+    attn.max_query_tokens = 4
+    attn.k_proj = None
+    attn.q_proj = None
+    attn.v_proj = None
+    attn.prefill_span_right = torch.tensor([3, 3, 3, 3], dtype=torch.int32)
+    attn.q_norm = torch.ones(4, dtype=torch.bfloat16)
+    attn.k_norm = torch.ones(4, dtype=torch.bfloat16)
+    w_qk = torch.randn((2 + 1) * 4, 8, dtype=torch.bfloat16) * 0.1
+    attn.qk_proj = lambda x: torch.nn.functional.linear(x, w_qk)
+
+    written = {}
+    attn.writer_v = lambda lo, hi, slots: written.update({"v": (lo.shape, hi.shape)})
+    attn.writer_k = lambda key, hi, slots: written.update({"k": (key.shape, hi.shape)})
+    attn._attend_query = lambda query, tokens, **kw: query.reshape(tokens, -1)
+
+    source = torch.randn(4, 8, dtype=torch.bfloat16)
+    cos = torch.ones(4, 4, dtype=torch.bfloat16)
+    sin = torch.zeros(4, 4, dtype=torch.bfloat16)
+    meta = SimpleNamespace(
+        page_table=torch.zeros((1, 2), dtype=torch.int32),
+        prefill_span_right=None,
+        positions=torch.arange(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+    )
+    cache_meta = SimpleNamespace(slots=torch.arange(4, dtype=torch.int32), lengths=torch.tensor([4], dtype=torch.int32))
+
+    out = attn(source, cos, sin, metadata=meta, cache_metadata=cache_meta)
+    assert out.shape == (4, 8)
+    assert written["v"] == ((4, 1, 2), (4, 1, 2))
+    assert written["k"] == ((4, 1, 4), (4, 1, 2))
+
 
 def test_cute_dispatch_rejects_query_mismatch_and_capture_fallback(monkeypatch):
     from types import SimpleNamespace

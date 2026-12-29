@@ -213,7 +213,11 @@
   `SoftcappedResume` project BF16 `lm_head` weights directly into FP32 logits
   with Gemma 4 softcapping (`30.0`), avoiding a duplicate FP32 weight copy.
 - **Qualification status:** `bison-1-nvfp4` is qualified on single-GPU SM120
-  (72/72 compiled CUDA graph bitwise replay, 948/948 `avbiswas/bev-decision`
-  parity against BF16, exact 1536..130,502 HTTP 200 and 132,000 HTTP 400
-  boundaries, cold throughput across Dataset/8k/32k/64k/100k/128k). `bison-1`
-  (BF16) is unit-tested on config, contract, and weight-plan validation only.
+  with the companion `NVIDIA/hyperflare-inference#1537` and `#1547` serving
+  stack (72/72 compiled CUDA graph strict bitwise replay, `avbiswas/bev-decision`
+  evaluation across 948 decisions with 0 errors: 0.8049 vs. 0.8196 BF16
+  accuracy, 0.9378 top-1 agreement, 0.01964 mean KLD, 0.9406 AUROC, exact
+  McNemar `p=0.0704`; exact 1,536..130,502 HTTP 200 and 132,000 HTTP 400
+  boundaries; cold throughput across the 10-case decision dataset and
+  8k/32k/64k/100k/128k buckets). `bison-1` (BF16) is unit-tested on config,
+  contract, and weight-plan validation only.

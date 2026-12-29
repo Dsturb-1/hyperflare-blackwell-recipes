@@ -376,6 +376,66 @@ def test_bison1_parameters_fail_closed_on_kv_dtype_and_unaligned_large_chunk():
     with pytest.raises(ValueError, match="attention_k_eq_v"):
         Bison1Config.from_dict(bad_keqv, readout_raw=_readout_raw())
 
+    bad_ple = _bison1_raw_config()
+    bad_ple["text_config"]["hidden_size_per_layer_input"] = 256
+    bad_ple["text_config"]["vocab_size_per_layer_input"] = 262144
+    with pytest.raises(ValueError, match="per-layer embeddings"):
+        Bison1Config.from_dict(bad_ple, readout_raw=_readout_raw())
+
+    bad_shared = _bison1_raw_config()
+    bad_shared["text_config"]["num_kv_shared_layers"] = 2
+    with pytest.raises(ValueError, match="KV-shared layers"):
+        Bison1Config.from_dict(bad_shared, readout_raw=_readout_raw())
+
+
+def test_bison1_recipe_prepare_threads_validated_config_without_reparsing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import hyperflare_recipes.recipes.bison1.bootstrap as bison_bootstrap
+    import hyperflare_recipes.recipes.bison1.recipe as bison_recipe
+
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(_bison1_raw_config(nvfp4=True)), encoding="utf-8")
+    (snap / "readout.json").write_text(json.dumps(_readout_raw()), encoding="utf-8")
+
+    load_calls = 0
+    orig_load = Bison1Config.load
+
+    def _counting_load(cls, path):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(path)
+
+    resolve_calls = 0
+
+    def _fake_resolve(_snap, n_slots):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return list(range(100, 100 + n_slots))
+
+    monkeypatch.setattr(Bison1Config, "load", classmethod(_counting_load))
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.bison1.frontend.resolve_slot_token_ids",
+        _fake_resolve,
+    )
+    monkeypatch.setattr(bison_bootstrap, "resolve_slot_token_ids", _fake_resolve)
+    monkeypatch.setattr(bison_recipe, "common_preparation_kwargs", lambda plan, **kw: {"parameters": plan.parameters})
+
+    captured = {}
+
+    def _fake_rank(*args, **kwargs):
+        captured["called"] = True
+        return "prepared-sentinel"
+
+    monkeypatch.setattr(bison_bootstrap, "prepare_gemma4_rank", _fake_rank)
+
+    fake_plan = SimpleNamespace(world_size=1, minimum_pages=8, hub_cache=None, parameters=BISON1.parameters)
+    res = BISON1.prepare(snap, fake_plan, compile_forwards=False, kernel_cache=None, progress=None)
+    assert res == "prepared-sentinel"
+    assert captured["called"] is True
+    assert load_calls == 1
+    assert resolve_calls == 1
+
 
 def test_bison1_prepare_validates_slot_tokenizer_before_weight_loading(tmp_path, monkeypatch):
     from types import SimpleNamespace

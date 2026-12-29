@@ -59,6 +59,7 @@ from .staged import (
     run_full_attn_mlp_tile,
     run_full_kv_tile,
     run_sliding_tile,
+    unsupported_bison1_tiled_feature,
 )
 from .weights import validate_bison1_weight_plan
 
@@ -339,24 +340,39 @@ class Bison1FullPrefillAttention:
 
     def __call__(self, source, cos, sin=None, *, metadata, cache_metadata, **_unused):
         page_table = metadata.page_table[0] if metadata.page_table.shape[0] == 1 else metadata.page_table
-        if self.qk_proj is not None and source.is_cuda:
+        span_right = (
+            metadata.prefill_span_right
+            if metadata.prefill_span_right is not None
+            else self.prefill_span_right
+        )
+        if self.qk_proj is not None:
             tokens = source.shape[0]
-            cos_sin = self._pack_cos_sin(cos, sin)
-            query, key, lo, hi = qk_gemma4_norm_rope_keqv(
-                self.qk_proj(source),
-                self.q_norm,
-                self.k_norm,
-                cos_sin,
-                q_heads=self.heads,
-                kv_heads=self.kv_heads,
-                head_dim=self.dim,
-                eps=self.eps,
-            )
-            span_right = (
-                metadata.prefill_span_right
-                if metadata.prefill_span_right is not None
-                else self.prefill_span_right
-            )
+            if source.is_cuda:
+                cos_sin = self._pack_cos_sin(cos, sin)
+                query, key, lo, hi = qk_gemma4_norm_rope_keqv(
+                    self.qk_proj(source),
+                    self.q_norm,
+                    self.k_norm,
+                    cos_sin,
+                    q_heads=self.heads,
+                    kv_heads=self.kv_heads,
+                    head_dim=self.dim,
+                    eps=self.eps,
+                )
+            else:
+                if sin is None:
+                    cos, sin = unpack_compact_rope(cos, self.dim)
+                q_dim = self.heads * self.dim
+                qk = self.qk_proj(source)
+                raw_q = qk[:, :q_dim]
+                k_raw = qk[:, q_dim:].view(tokens, self.kv_heads, self.dim)
+                q = rms_norm(raw_q.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
+                query = apply_rotary_pos_emb(q, cos, sin)
+                k = rms_norm(k_raw, self.k_norm, self.eps)
+                key = apply_rotary_pos_emb(k, cos, sin)
+                value = rms_norm_no_scale(k_raw, self.eps)
+                half_dim = self.dim // 2
+                lo, hi = value[:, :, :half_dim].contiguous(), value[:, :, half_dim:].contiguous()
             self.writer_v(lo, hi, cache_metadata.slots)
             self.writer_k(key, hi, cache_metadata.slots)
             return self._attend_query(
@@ -369,11 +385,6 @@ class Bison1FullPrefillAttention:
                 query_start_loc=metadata.query_start_loc,
                 max_query_tokens=self.max_query_tokens,
             )
-        span_right = (
-            metadata.prefill_span_right
-            if metadata.prefill_span_right is not None
-            else self.prefill_span_right
-        )
         self.write_kv(source, cos, sin, slots=cache_metadata.slots)
         return self.attend(
             source,
@@ -426,6 +437,13 @@ class Bison1PreparedDecoder(PreparedDecoder):
             use_compact_rope=True,
             **kwargs,
         )
+        if self.prefill_tile_size is not None:
+            unsupported = unsupported_bison1_tiled_feature(self)
+            if unsupported is not None:
+                raise ValueError(
+                    f"Bison-1 tiled prefill (tokens={tokens} > {PREFILL_TILE_TOKENS}) "
+                    f"does not support {unsupported}"
+                )
 
     def __call__(self, metadata):
         if self.prefill_tile_size is None:
@@ -525,13 +543,17 @@ def prepare(
     hub_cache: Path | None = None,
     progress=None,
     core_storage=None,
+    bison_cfg: Bison1Config | None = None,
+    decision_settings: dict | None = None,
 ):
     snapshot = Path(snapshot).resolve()
-    bison_cfg = Bison1Config.load(snapshot)
-    require_fp32_lm_head(bison_cfg)
-    validate_bison1_weight_plan(bison_cfg)
-    slot_ids = resolve_slot_token_ids(snapshot, bison_cfg.slot_decision.n_slots)
-    decision_settings = build_decision_settings(bison_cfg, slot_token_ids=slot_ids)
+    if bison_cfg is None:
+        bison_cfg = Bison1Config.load(snapshot)
+        require_fp32_lm_head(bison_cfg)
+        validate_bison1_weight_plan(bison_cfg)
+    if decision_settings is None:
+        slot_ids = resolve_slot_token_ids(snapshot, bison_cfg.slot_decision.n_slots)
+        decision_settings = build_decision_settings(bison_cfg, slot_token_ids=slot_ids)
 
     gemma4_config = _to_gemma4_config(
         common_kwargs,

@@ -124,7 +124,7 @@ def prepare(
     require_fp32_lm_head(cfg)
     validate_bison1_weight_plan(cfg)
     slot_ids = resolve_slot_token_ids(Path(snapshot), cfg.slot_decision.n_slots)
-    build_decision_settings(cfg, slot_token_ids=slot_ids)
+    decision_settings = build_decision_settings(cfg, slot_token_ids=slot_ids)
 
     from .bootstrap import prepare as prepare_model
 
@@ -144,6 +144,8 @@ def prepare(
         hub_cache=plan.hub_cache,
         progress=progress,
         core_storage=core_storage,
+        bison_cfg=cfg,
+        decision_settings=decision_settings,
     )
 
 

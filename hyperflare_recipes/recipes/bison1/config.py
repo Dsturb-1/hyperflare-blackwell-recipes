@@ -136,6 +136,15 @@ class Bison1Config:
             raise ValueError("Bison-1 recipe targets dense Gemma 4 slot-decision checkpoints, not MoE")
         if not model.attention_k_eq_v:
             raise ValueError("Bison-1 requires attention_k_eq_v=True on full-attention layers")
+        if model.ple_dim > 0:
+            raise ValueError(
+                f"Bison-1 recipe does not support per-layer embeddings (hidden_size_per_layer_input={model.ple_dim})"
+            )
+        if model.first_kv_shared_layer < model.num_layers:
+            raise ValueError(
+                "Bison-1 recipe does not support KV-shared layers "
+                f"(first_kv_shared_layer={model.first_kv_shared_layer} < num_layers={model.num_layers})"
+            )
         return cls(model=model, slot_decision=slot_decision, fp32_lm_head=fp32_lm_head)
 
     @property

@@ -79,7 +79,31 @@ def _apply_layer_norm(layer, method_name: str, x: torch.Tensor, weight: torch.Te
     return rms_norm(x, weight, layer.eps)
 
 
+def unsupported_bison1_tiled_feature(decoder) -> str | None:
+    """Return a descriptive reason when `decoder` attaches features unsupported by tiled prefill."""
+    if getattr(decoder, "scoring", None) is not None:
+        return "prompt scoring"
+    if getattr(decoder, "vision", None) is not None:
+        return "vision"
+    if getattr(decoder, "audio", None) is not None:
+        return "audio"
+    if getattr(decoder, "ple_embedding", None) is not None:
+        return "per-layer embeddings (PLE)"
+    for layer in getattr(decoder, "layers", ()):
+        if getattr(layer, "moe", None) is not None:
+            return "MoE layers"
+        if getattr(layer, "ple_gate", None) is not None:
+            return "per-layer embedding gates (PLE)"
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None and getattr(attn, "shared_kv", False):
+            return "KV-shared layers"
+    return None
+
+
 def _apply_mlp(layer, residual: torch.Tensor, attn_out: torch.Tensor) -> torch.Tensor:
+    apply_block = getattr(layer, "apply_mlp_block", None)
+    if apply_block is not None:
+        return apply_block(residual, attn_out)
     hidden = residual + _apply_layer_norm(layer, "apply_post_attn_norm", attn_out, layer.post_attention_layernorm)
     mlp_in = _apply_layer_norm(layer, "apply_pre_ffn_norm", hidden, layer.pre_feedforward_layernorm)
     gate = layer.gate_proj(mlp_in)
@@ -192,6 +216,10 @@ def run_full_attn_mlp_tile(
     cache_lengths: torch.Tensor,
 ) -> torch.Tensor:
     """Pass 2 for a full-attention PrefixLM layer: exact span attention over full KV + MLP."""
+    if page_table.shape[0] != 1:
+        raise ValueError(
+            f"Bison-1 tiled full attention requires a single-request page_table (rows=1), got {page_table.shape[0]}"
+        )
     normalized = _apply_layer_norm(layer, "apply_input_norm", tile_hidden, layer.input_layernorm)
     attn_out = layer.self_attn.attend(
         normalized,
@@ -407,17 +435,10 @@ def build_bison1_tiled_stages(gen):
     if (
         tile_size is None
         or decoder.mode != "prefill"
-        or decoder.scoring is not None
-        or decoder.vision is not None
-        or getattr(decoder, "audio", None) is not None
-        or decoder.ple_embedding is not None
+        or unsupported_bison1_tiled_feature(decoder) is not None
         or gen.context is not None
         or gen._rows != 1
     ):
-        return None
-    if any(layer.moe is not None or layer.ple_gate is not None for layer in decoder.layers):
-        return None
-    if any(layer.is_sliding and getattr(layer.self_attn, "shared_kv", False) for layer in decoder.layers):
         return None
 
     tokens = decoder.prefill_tokens
