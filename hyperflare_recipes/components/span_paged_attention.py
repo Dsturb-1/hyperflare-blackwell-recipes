@@ -420,7 +420,7 @@ def paged_span_prefill(
                 prefill_span_right,
                 output,
                 softmax_scale=float(softmax_scale),
-                query_start_loc=query_start_loc,
+                query_start_loc=qsl,
                 max_req_tokens=max_req_tokens,
                 batch=batch,
                 plan_handle=plan_handle,
@@ -428,7 +428,6 @@ def paged_span_prefill(
         if backend == "cute":
             raise RuntimeError("SM120 CuTe span_paged_prefill backend requested but unsupported for these operands")
 
-    half_dim = dim // 2
     group_size = num_heads // kv_heads
     head_block = _resolve_gqa_head_block(group_size, block_m)
     head_groups_per_kv = group_size // head_block

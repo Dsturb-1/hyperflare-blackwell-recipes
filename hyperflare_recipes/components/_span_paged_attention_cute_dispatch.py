@@ -27,18 +27,6 @@ from ._span_paged_attention_cute import (
 )
 from .native_operator import is_sm120, native_plan
 
-_DUMMY_QSL_CACHE: dict[torch.device, torch.Tensor] = {}
-
-
-def _dummy_qsl(device: torch.device) -> torch.Tensor:
-    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-        return torch.empty((2,), dtype=torch.int32, device=device)
-    buf = _DUMMY_QSL_CACHE.get(device)
-    if buf is None:
-        buf = torch.zeros((2,), dtype=torch.int32, device=device)
-        _DUMMY_QSL_CACHE[device] = buf
-    return buf
-
 
 @torch.library.custom_op("flare::span_paged_prefill_cute", mutates_args=("output",))
 def _execute_span_paged_prefill_cute(
@@ -66,19 +54,29 @@ def _execute_span_paged_prefill_cute(
     ):
         if tensor.data_ptr() % 16 != 0:
             raise ValueError(f"span_paged_prefill_cute requires 16-byte aligned {name}")
+    group_size = int(q.shape[1]) // int(k_cache.shape[2])
+    page_size = int(k_cache.shape[1])
+    query = SpanPagedPrefillCuteQuery(
+        group_size=group_size,
+        page_size=page_size,
+        single_request=bool(single_request),
+        pos_is_i64=positions.dtype == torch.int64,
+        sr_is_i64=span_right.dtype == torch.int64,
+    )
     if plan_handle >= 0:
         plan = plan_from_handle(plan_handle)
         state = require_prepared(plan, plan.component_id, output.device)
+        if state.query != query:
+            raise ValueError(
+                f"span_paged_prefill_cute prepared plan descriptor {state.query!r} "
+                f"does not match runtime query {query!r}"
+            )
     else:
-        group_size = int(q.shape[1]) // int(k_cache.shape[2])
-        page_size = int(k_cache.shape[1])
-        query = SpanPagedPrefillCuteQuery(
-            group_size=group_size,
-            page_size=page_size,
-            single_request=bool(single_request),
-            pos_is_i64=positions.dtype == torch.int64,
-            sr_is_i64=span_right.dtype == torch.int64,
-        )
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "span_paged_prefill_cute cannot fall back to standalone compilation "
+                "during CUDA graph capture without a prepared plan_handle"
+            )
         state = _standalone_state(query, output.device)
     state.run(
         q,
@@ -243,11 +241,12 @@ def launch_span_paged_prefill_cute(
     pt_2d = page_table.unsqueeze(0) if page_table.ndim == 1 else page_table
     single_request = int(batch) == 1
     eff_lengths = lengths[:1] if single_request else lengths
-    eff_qsl = (
-        _dummy_qsl(query.device)
-        if single_request or query_start_loc is None
-        else query_start_loc
-    )
+    if query_start_loc is None:
+        from .span_paged_attention import _dummy_qsl
+
+        eff_qsl = _dummy_qsl(query.device)
+    else:
+        eff_qsl = query_start_loc
     _execute_span_paged_prefill_cute(
         query,
         key_cache,

@@ -80,7 +80,6 @@ def build_decision_settings(
     config: Bison1Config,
     *,
     slot_token_ids: Sequence[int],
-    prefix_boundary_token_id: int | None = None,
 ) -> dict:
     """Build generic `FrontendSettings.decision` metadata from validated Bison-1 config."""
     max_slots = config.slot_decision.n_slots
@@ -91,14 +90,7 @@ def build_decision_settings(
         raise ValueError("slot_token_ids contains duplicate token IDs")
     if any(tok < 0 or tok >= config.model.vocabulary for tok in ids):
         raise ValueError("slot_token_ids contains out-of-vocabulary token ID")
-    result: dict = {
-        "has_template": True,
+    return {
         "max_slots": max_slots,
         "slot_token_ids": ids,
     }
-    if prefix_boundary_token_id is not None:
-        boundary = int(prefix_boundary_token_id)
-        if boundary < 0 or boundary >= config.model.vocabulary:
-            raise ValueError(f"prefix_boundary_token_id out of vocabulary: {boundary}")
-        result["prefix_boundary_token_id"] = boundary
-    return result

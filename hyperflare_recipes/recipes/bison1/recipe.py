@@ -60,14 +60,29 @@ class Bison1Parameters(RecipeParameters):
 
     def validate(self, context) -> None:
         super().validate(context)
-        if (
-            self.prefill_chunk > _PREFILL_TILE_TOKENS
-            and self.prefill_chunk % _PREFILL_FALLBACK_TILE_TOKENS != 0
-        ):
-            raise UsageError(
-                f"Bison-1 prefill_chunk above {_PREFILL_TILE_TOKENS} must be a multiple of "
-                f"{_PREFILL_FALLBACK_TILE_TOKENS} for tiled PrefixLM execution, got {self.prefill_chunk}"
+        if self.prefill_chunk > _PREFILL_TILE_TOKENS:
+            from ignition.components.capacity import prefill_capacities
+            from hyperflare_recipes.recipes.gemma4.config import merge_prefill_capacities
+
+            if self.prefill_chunk % _PREFILL_FALLBACK_TILE_TOKENS != 0:
+                raise UsageError(
+                    f"Bison-1 prefill_chunk above {_PREFILL_TILE_TOKENS} must be a multiple of "
+                    f"{_PREFILL_FALLBACK_TILE_TOKENS} for tiled PrefixLM execution, got {self.prefill_chunk}"
+                )
+            caps = merge_prefill_capacities(
+                prefill_capacities(self.prefill_chunk),
+                self.prefill_chunk,
+                BISON1_EXTRA_PREFILL_CAPACITIES,
             )
+            unsupported = [
+                cap for cap in caps if cap > _PREFILL_TILE_TOKENS and cap % _PREFILL_FALLBACK_TILE_TOKENS != 0
+            ]
+            if unsupported:
+                raise UsageError(
+                    f"Bison-1 prefill_chunk={self.prefill_chunk} derives unsupported tiled prefill "
+                    f"capacities {unsupported} above {_PREFILL_TILE_TOKENS} (must be multiples of "
+                    f"{_PREFILL_FALLBACK_TILE_TOKENS})"
+                )
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
@@ -100,12 +115,16 @@ def prepare(
     ranks=None,
 ):
     from .config import Bison1Config, require_fp32_lm_head
+    from .frontend import build_decision_settings, resolve_slot_token_ids
     from .weights import validate_bison1_weight_plan
 
-    # Fail closed on checkpoint metadata, FP32 lm_head, and NVFP4 MLP-only weight plan.
+    # Fail closed on checkpoint metadata, FP32 lm_head, NVFP4 weight plan, and slot tokenizer IDs
+    # before loading weights or capturing graphs.
     cfg = Bison1Config.load(snapshot)
     require_fp32_lm_head(cfg)
     validate_bison1_weight_plan(cfg)
+    slot_ids = resolve_slot_token_ids(Path(snapshot), cfg.slot_decision.n_slots)
+    build_decision_settings(cfg, slot_token_ids=slot_ids)
 
     from .bootstrap import prepare as prepare_model
 
@@ -158,6 +177,11 @@ def build_gemma4_parameters(params):
         if GEMMA4_RECIPE.parameters.vision is not None
         else None
     )
+    audio = (
+        replace(GEMMA4_RECIPE.parameters.audio, enabled=False)
+        if GEMMA4_RECIPE.parameters.audio is not None
+        else None
+    )
     return replace(
         GEMMA4_RECIPE.parameters,
         max_concurrency=params.max_concurrency,
@@ -170,6 +194,7 @@ def build_gemma4_parameters(params):
         mixed_prefill=None,
         speculation=None,
         vision=vision,
+        audio=audio,
     )
 
 

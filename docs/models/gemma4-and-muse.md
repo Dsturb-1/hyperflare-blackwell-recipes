@@ -184,19 +184,26 @@
   `--mixed-prefill` (ordinary width-1 and speculative Assistant MTP `width > 1`
   `MIXED` graphs), and `--native-dense-activations`.
 
-## `bison1` (`bison-1`, `bison-1-nvfp4`)
+## `bison1` (`bison-1`, `bison-1-nvfp4` — held out of official catalog)
 
+- **Catalog status:** Held out of `hyperflare_recipes/recipes/__init__.py`
+  until the prerequisite `NVIDIA/hyperflare-inference` span-packing and
+  decision-frontend contracts land. Import `hyperflare_recipes.recipes.bison1.recipe.RECIPE`
+  explicitly (or pass `recipes=(RECIPE,)` to `ignition.cli.main`) to prepare
+  checkpoints directly.
 - **Checkpoints and topology:** `baselabs/bison-1@c76ff8c1` (BF16, 65.4 GiB
   stored) and `Dsturb/bison-1-NVFP4@f88b389d` (NVFP4 MLP-only, 32.6 GiB stored),
-  text-only **single-GPU (`TP=1`)**, 131,072-token context, 128-token fixed FP8
-  KV pages (`--kv-cache-dtype` flag not exposed), default concurrency 16 (max 64),
-  default 131,072-token `prefill_chunk` (chunks above 8,192 must be 4,096-aligned),
-  `--packed-prefill` enabled by default (`(2,128,256)` through `(16,128,2048)`),
-  and no `--prompt-logprobs` (decision scoring uses `terminal_prefill` +
-  `logprob_token_ids`). Because the `baselabs/bison-1` model card documents a
-  single-pass decision model without text-generation sampling recommendations,
-  sampling defaults (`temperature=1.0`, `top_p=0.95`, `top_k=64`, remaining
-  parameters neutral) inherit the Gemma 4 base model-card recommendations.
+  text-only **single-GPU (`TP=1`)** (vision and audio disabled), 131,072-token
+  context, 128-token fixed FP8 KV pages (`--kv-cache-dtype` flag not exposed),
+  default concurrency 16 (max 64), default 131,072-token `prefill_chunk`
+  (every derived capacity above 8,192 in the prefill capacity ladder must be
+  divisible by 4,096), `--packed-prefill` enabled by default (`(2,128,256)`
+  through `(16,128,2048)`), and no `--prompt-logprobs` (decision scoring uses
+  `terminal_prefill` + `logprob_token_ids`). Because the `baselabs/bison-1`
+  model card documents a single-pass decision model without text-generation
+  sampling recommendations, sampling defaults (`temperature=1.0`, `top_p=0.95`,
+  `top_k=64`, remaining parameters neutral) inherit the Gemma 4 base model-card
+  recommendations.
 - **Tiled 131k PrefixLM and FP32 readout:** Full-attention layers (10 of 60)
   bind `PREFILL_SPAN_RIGHT` and run block-bidirectional paged prefill attention
   via `components/span_paged_attention.py` (Triton for short/warm suffixes,

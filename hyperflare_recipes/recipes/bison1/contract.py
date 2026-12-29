@@ -24,8 +24,14 @@ def prepare(
     mtp: bool = False,
     vision: bool = False,
     image_slots: int = 0,
+    audio: bool = False,
+    audio_slots: int = 0,
     config=None,
 ):
+    if audio or audio_slots:
+        raise ValueError(
+            f"Bison-1 recipe is text-only and does not support audio (audio={audio}, audio_slots={audio_slots})"
+        )
     del world_size, mtp, vision, image_slots
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
     for kind in ("prefill", "terminal_prefill", "scored_prefill"):

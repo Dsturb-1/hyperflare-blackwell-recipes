@@ -202,15 +202,15 @@ class Bison1FullPrefillAttention:
         if (
             pool.kv_dtype == torch.float8_e4m3fn
             and self.dim == 512
-            and self.max_query_tokens > 128
             and source.device.type == "cuda"
         ):
             from hyperflare_recipes.components._span_paged_attention_cute_dispatch import (
                 PreparedSpanPagedPrefill,
+                _CUTE_MIN_COLD_QUERY_TOKENS,
                 is_sm120,
             )
 
-            if is_sm120(source.device):
+            if self.max_query_tokens >= _CUTE_MIN_COLD_QUERY_TOKENS and is_sm120(source.device):
                 span_plan = PreparedSpanPagedPrefill(
                     num_heads=self.heads,
                     kv_heads=self.kv_heads,
@@ -530,6 +530,8 @@ def prepare(
     bison_cfg = Bison1Config.load(snapshot)
     require_fp32_lm_head(bison_cfg)
     validate_bison1_weight_plan(bison_cfg)
+    slot_ids = resolve_slot_token_ids(snapshot, bison_cfg.slot_decision.n_slots)
+    decision_settings = build_decision_settings(bison_cfg, slot_token_ids=slot_ids)
 
     gemma4_config = _to_gemma4_config(
         common_kwargs,
@@ -559,10 +561,9 @@ def prepare(
             return annotated_template_asset(chat_tpl.read_bytes(), patch_path)
         return chat_template_asset(model_cfg.hidden, cache_dir=hub_cache)
 
-    def _finalize_server_config(server_config: dict, assets: dict, snap: Path, _cfg) -> None:
+    def _finalize_server_config(server_config: dict, assets: dict, _snap: Path, _cfg) -> None:
         assets["decision_template"] = verified_text_asset(DECISION_TEMPLATE)
-        slot_ids = resolve_slot_token_ids(snap, bison_cfg.slot_decision.n_slots)
-        server_config["frontend"]["decision"] = build_decision_settings(bison_cfg, slot_token_ids=slot_ids)
+        server_config["frontend"]["decision"] = dict(decision_settings)
 
     return prepare_gemma4_rank(
         snapshot,

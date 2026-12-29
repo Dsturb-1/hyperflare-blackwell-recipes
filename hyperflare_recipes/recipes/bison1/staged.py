@@ -8,7 +8,7 @@ complete logical prefix block `[0..prefix_len)` before committing layer outputs.
 At 131,072-token capacity, materializing untiled intermediate attention and MLP
 activations across all tokens would consume ~20+ GiB of transient graph scratch.
 
-For prefill capacities larger than `_PREFILL_TILE_TOKENS` (8,192), each layer
+For prefill capacities larger than `PREFILL_TILE_TOKENS` (8,192), each layer
 tiles token-local work into `T`-token slices (8,192 or 4,096) while preserving
 exact semantics:
 - `_Bison1TiledBeginStage` computes compact rotary `(cos, sin)` tables once per
@@ -200,6 +200,7 @@ def run_full_attn_mlp_tile(
         lengths=cache_lengths,
         positions=tile_pos,
         span_right=tile_span_right,
+        max_query_tokens=layer.self_attn.max_query_tokens,
     )
     return _apply_mlp(layer, tile_hidden, attn_out)
 
@@ -260,7 +261,7 @@ class _Bison1TiledBeginStage:
             m.positions.view(self.num_tiles, self.tile_size),
             sliding_cs,
             full_cs,
-            span_source.clone().view(self.num_tiles, self.tile_size),
+            span_source.view(self.num_tiles, self.tile_size),
             cache_meta.slots.view(self.num_tiles, self.tile_size),
             tile_offsets,
             m.starts,
@@ -408,6 +409,7 @@ def build_bison1_tiled_stages(gen):
         or decoder.mode != "prefill"
         or decoder.scoring is not None
         or decoder.vision is not None
+        or getattr(decoder, "audio", None) is not None
         or decoder.ple_embedding is not None
         or gen.context is not None
         or gen._rows != 1

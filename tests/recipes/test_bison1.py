@@ -103,28 +103,44 @@ def _readout_raw() -> dict:
     return {"readout": "slot_lm", "head_dim": 256, "n_slots": 256}
 
 
-def test_bison1_alias_and_repository_resolve_directly():
-    by_alias = resolve("bison-1")
+def test_bison1_held_out_of_official_catalog_and_resolves_explicitly():
+    from ignition.errors import UsageError
+    from ignition.registry import resolve as resolve_from
+    from hyperflare_recipes.recipes import aliases as official_aliases, recipes as official_recipes
+
+    # bison1 stays out of the official catalog until the prerequisite inference PRs land.
+    assert BISON1 not in official_recipes()
+    assert "bison-1" not in official_aliases()
+    assert "bison-1-nvfp4" not in official_aliases()
+    for alias in ("bison-1", "bison-1-nvfp4"):
+        with pytest.raises(UsageError):
+            resolve(alias)
+
+    # Explicit opt-in recipe resolution still resolves both pinned checkpoints cleanly.
+    by_alias = resolve_from("bison-1", recipes=(BISON1,))
     assert by_alias.recipe is BISON1
     assert by_alias.checkpoint.repository == BISON1_REPOSITORY
     assert by_alias.checkpoint.revision == BISON1_REVISION
 
-    by_repo = resolve(BISON1_REPOSITORY)
+    by_repo = resolve_from(BISON1_REPOSITORY, recipes=(BISON1,))
     assert by_repo.recipe is BISON1
     assert by_repo.checkpoint is by_alias.checkpoint
 
-    by_pinned = resolve(f"{BISON1_REPOSITORY}@{BISON1_REVISION}")
+    by_pinned = resolve_from(f"{BISON1_REPOSITORY}@{BISON1_REVISION}", recipes=(BISON1,))
     assert by_pinned.recipe is BISON1
     assert by_pinned.checkpoint is by_alias.checkpoint
 
-    nvfp4_alias = resolve("bison-1-nvfp4")
+    nvfp4_alias = resolve_from("bison-1-nvfp4", recipes=(BISON1,))
     assert nvfp4_alias.recipe is BISON1
     assert nvfp4_alias.checkpoint.repository == BISON1_NVFP4_REPOSITORY
     assert nvfp4_alias.checkpoint.revision == BISON1_NVFP4_REVISION
-    assert resolve(BISON1_NVFP4_REPOSITORY).checkpoint is nvfp4_alias.checkpoint
-    assert resolve(f"{BISON1_NVFP4_REPOSITORY}@{BISON1_NVFP4_REVISION}").checkpoint is nvfp4_alias.checkpoint
+    assert resolve_from(BISON1_NVFP4_REPOSITORY, recipes=(BISON1,)).checkpoint is nvfp4_alias.checkpoint
+    assert (
+        resolve_from(f"{BISON1_NVFP4_REPOSITORY}@{BISON1_NVFP4_REVISION}", recipes=(BISON1,)).checkpoint
+        is nvfp4_alias.checkpoint
+    )
 
-    # Standard Gemma 4 remains unaffected.
+    # Standard Gemma 4 remains unaffected in the official catalog.
     assert resolve("gemma-4-31b").recipe is GEMMA4
     assert resolve("gemma-4-31b-nvfp4").recipe is GEMMA4
 
@@ -239,6 +255,8 @@ def test_build_gemma4_parameters_sets_language_model_only_and_131k():
     assert g4.vision is not None
     assert g4.vision.language_model_only is True
     assert g4.vision.image_concurrency is None
+    assert g4.audio is not None
+    assert g4.audio.enabled is False
     assert g4.packed_prefill.enabled is True
     assert g4.mixed_prefill is None
     assert g4.speculation is None
@@ -248,6 +266,72 @@ def test_build_gemma4_parameters_sets_language_model_only_and_131k():
         replace(BISON1.parameters, packed_prefill=PackedPrefillParameters(enabled=False))
     )
     assert disabled.packed_prefill.enabled is False
+
+
+def test_bison1_contract_prepare_matches_gemma4_bootstrap_kwargs_and_rejects_audio():
+    import inspect
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation.execution import GraphSignature
+    from hyperflare_recipes.recipes.bison1.contract import prepare as prepare_contract
+    from hyperflare_recipes.recipes.gemma4.contract import prepare as gemma4_contract_prepare
+
+    gemma4_params = set(inspect.signature(gemma4_contract_prepare).parameters)
+    bison1_params = set(inspect.signature(prepare_contract).parameters)
+    assert gemma4_params.issubset(bison1_params)
+
+    sig = GraphSignature(
+        "prefill",
+        1,
+        128,
+        ("token_ids", "prefill_positions", "query_lengths", "prefill_span_right"),
+        speculation_enabled=False,
+    )
+    page_tensor = torch.zeros((2, 128, 4, 512), dtype=torch.float8_e4m3fn)
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(row_bytes=4096),
+        pages={"layer0.k": page_tensor},
+        kv_dtype=torch.float8_e4m3fn,
+    )
+    buffers = {
+        "cache.layer0.k": page_tensor,
+        "state_pool": torch.zeros((2, 4096), dtype=torch.uint8),
+        "request_pending_token": torch.zeros((2, 8), dtype=torch.uint8),
+        "page_tables": torch.zeros((2, 4), dtype=torch.int32),
+        "token_ids": torch.zeros((128,), dtype=torch.int32),
+        "prefill_positions": torch.zeros((128,), dtype=torch.int32),
+        "query_lengths": torch.zeros((1,), dtype=torch.int32),
+        "prefill_span_right": torch.zeros((128,), dtype=torch.int32),
+    }
+    contract = prepare_contract(
+        {"prefill-128": sig},
+        buffers,
+        pool,
+        vocabulary=262144,
+        world_size=1,
+        mtp=False,
+        vision=False,
+        image_slots=0,
+        audio=False,
+        audio_slots=0,
+        config=None,
+    )
+    assert contract["vocabulary"] == 262144
+
+    with pytest.raises(ValueError, match="does not support audio"):
+        prepare_contract(
+            {"prefill-128": sig},
+            buffers,
+            pool,
+            vocabulary=262144,
+            world_size=1,
+            mtp=False,
+            vision=False,
+            image_slots=0,
+            audio=True,
+            audio_slots=1,
+            config=None,
+        )
 
 
 def test_bison1_tiled_headroom_fits_131k_on_sm120():
@@ -272,20 +356,53 @@ def test_bison1_parameters_fail_closed_on_kv_dtype_and_unaligned_large_chunk():
     assert BISON1.parameters.prompt_logprobs is None
     assert all(ckpt.expansion_bytes == 0 for ckpt in BISON1.checkpoints)
 
+    combined_recipes = (*official_recipes(), BISON1)
     for alias in ("bison-1", "bison-1-nvfp4"):
         with pytest.raises(UsageError, match="--kv-cache-dtype is not supported"):
-            parse_args(["export", alias, "--kv-cache-dtype", "fp8"], recipes=official_recipes())
+            parse_args(["export", alias, "--kv-cache-dtype", "fp8"], recipes=combined_recipes)
 
     ctx = ParameterContext(recipe=BISON1)
     bad_chunk = replace(BISON1.parameters, prefill_chunk=10240)
     with pytest.raises(UsageError, match="multiple of 4096"):
         bad_chunk.validate(ctx)
-    replace(BISON1.parameters, prefill_chunk=12288).validate(ctx)
+    for bad_ladder_chunk in (12288, 20480, 24576):
+        with pytest.raises(UsageError, match="derives unsupported tiled prefill capacities"):
+            replace(BISON1.parameters, prefill_chunk=bad_ladder_chunk).validate(ctx)
+    for valid_chunk in (4096, 8192, 16384, 32768, 65536, 131072):
+        replace(BISON1.parameters, prefill_chunk=valid_chunk).validate(ctx)
 
     bad_keqv = _bison1_raw_config()
     bad_keqv["text_config"]["attention_k_eq_v"] = False
     with pytest.raises(ValueError, match="attention_k_eq_v"):
         Bison1Config.from_dict(bad_keqv, readout_raw=_readout_raw())
+
+
+def test_bison1_prepare_validates_slot_tokenizer_before_weight_loading(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import hyperflare_recipes.recipes.bison1.bootstrap as bison_bootstrap
+
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(_bison1_raw_config(nvfp4=True)), encoding="utf-8")
+    (snap / "readout.json").write_text(json.dumps(_readout_raw()), encoding="utf-8")
+    # Missing tokenizer.json must fail before prepare_gemma4_rank is ever called.
+    called = []
+    monkeypatch.setattr(bison_bootstrap, "prepare_gemma4_rank", lambda *a, **kw: called.append((a, kw)))
+
+    with pytest.raises(Exception, match=r"tokenizer\.json"):
+        bison_bootstrap.prepare(snap, {"parameters": BISON1.parameters})
+    assert called == []
+
+    fake_plan = SimpleNamespace(world_size=1, minimum_pages=8, hub_cache=None, parameters=BISON1.parameters)
+    with pytest.raises(Exception, match=r"tokenizer\.json"):
+        BISON1.prepare(
+            snap,
+            fake_plan,
+            compile_forwards=False,
+            kernel_cache=None,
+            progress=None,
+        )
+    assert called == []
 
 
 def test_bison1_intermediate_prefill_capacities_opt_in_only():
